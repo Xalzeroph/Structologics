@@ -310,9 +310,11 @@ class Program:
         names = set(graph.locals)
         while name in names:
             name += "_"
+        if self.kind == "discovery":
+            return f"sl_discover {name} := {term}"
         if self.kind == "refutation":
             term = f"Not ({term})"
-        return f"have {name} : {term} := ?_"
+        return f"sl_probe {name} : {term}"
 
     def render(self):
         """Linear output traversal of a complete finite native prefix."""

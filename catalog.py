@@ -68,6 +68,22 @@ class Catalog:
         self.metadata = dict(self.db.execute("SELECT key,value FROM metadata"))
         self.active_graphs = {}
 
+    def curriculum_names(self,seed,cursor,count):
+        """Visit the existing native declaration index without a task corpus."""
+        import math
+        size=int(self.metadata["declarations"])
+        if not size:
+            return (),cursor
+        stride=seed%size or 1
+        while math.gcd(stride,size)!=1:
+            stride+=1
+        names=[]
+        for index in range(cursor,min(cursor+count,size)):
+            rowid=(seed+index*stride)%size+1
+            row=self.db.execute("SELECT name FROM declarations WHERE rowid=? AND value_id IS NOT NULL",(rowid,)).fetchone()
+            if row is not None:
+                names.append(row[0])
+        return tuple(names),min(cursor+count,size)
     def clear_active_graphs(self):
         self.active_graphs.clear()
 

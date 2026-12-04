@@ -154,6 +154,74 @@ elab "sl_local " n:num : term => do
       j := j + 1
   throwError "unknown scoped local index"
 
+private def curriculumQuestion (params : Array Expr) (typ : Expr)
+    (value : Option Expr := none) : MetaM Json := do
+  let closedType ← mkForallFVars params typ
+  let render (e : Expr) := withOptions (fun o => o.setBool `pp.fullNames true) (ppExpr e)
+  let statement ← render closedType
+  let prop ← isProp closedType
+  let fields := [("statement", toJson statement.pretty),
+                 ("intent", toJson (if prop then "prove" else "construct"))]
+  match value with
+  | none => return Json.mkObj fields
+  | some value =>
+    let closedValue ← mkLambdaFVars params value
+    let witness ← render closedValue
+    return Json.mkObj (fields ++ [("witness", toJson ("exact " ++ witness.pretty))])
+
+-- The generator can export a proposed native proposition as a standalone
+-- closed problem. Closing the actual telescope introduces no new axioms.
+elab "sl_probe " name:ident " : " proposition:term : tactic => withMainContext do
+  let prop ← Term.elabTerm proposition none
+  Term.synthesizeSyntheticMVarsNoPostponing
+  let prop ← instantiateMVars prop
+  unless ← isProp prop do
+    throwError "a mathematical conjecture must be a proposition"
+  let mut params : Array Expr := #[]
+  for decl in (← getLCtx) do
+    if !decl.isImplementationDetail then
+      params := params.push (mkFVar decl.fvarId)
+  let question ← curriculumQuestion params prop
+  evalTactic (← `(tactic| have $name : $proposition := ?_))
+  logInfo m!"SLQUESTION:{question.compress}"
+
+-- Proof/program-first task generation. The type of a generated term is the
+-- new problem, and its closed term is an optional witnessed training trace.
+-- Nothing is admitted to the library before independent native replay.
+elab "sl_discover " name:ident " := " expression:term : tactic => withMainContext do
+  let value ← Term.elabTerm expression none
+  Term.synthesizeSyntheticMVarsNoPostponing
+  let value ← instantiateMVars value
+  let typ ← instantiateMVars (← inferType value)
+  if value.hasMVar || typ.hasMVar then
+    throwError "a generated witness must be complete"
+  let mut params : Array Expr := #[]
+  for decl in (← getLCtx) do
+    if !decl.isImplementationDetail then
+      params := params.push (mkFVar decl.fvarId)
+  let question ← curriculumQuestion params typ (some value)
+  evalTactic (← `(tactic| have $name := $expression))
+  logInfo m!"SLQUESTION:{question.compress}"
+
+-- Generate a new problem from an actual certified proof/definition subterm.
+-- Opening the outer lambda telescope exposes its exact dependent context.
+-- Only the question goes to the learner; the term is an optional witness.
+elab "#sl_curriculum " name:ident seed:num : command => do
+  Command.liftTermElabM do
+    let info ← getConstInfo name.getId
+    let some value := info.value? (allowOpaque := true)
+      | return ()
+    let some seed := seed.raw.isNatLit? | return ()
+    lambdaTelescope value fun params body => do
+      let (_, state) := (exportExpr body).run {}
+      let candidates := (state.seen.toList.filter fun (e, _) =>
+        !e.hasLooseBVars && !e.hasMVar && e.isApp && e != body).toArray
+      if candidates.isEmpty then return ()
+      let selected := candidates[seed % candidates.size]!.1
+      let typ ← inferType selected
+      let question ← curriculumQuestion params typ (some selected)
+      logInfo m!"SLQUESTION:{question.compress}"
+
 -- Execute an action and project the resulting active proof state in one
 -- native REPL request. The replay certificate retains the original tactic.
 elab "sl_step " action:tactic : tactic => do

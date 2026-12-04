@@ -66,6 +66,7 @@ def main():
     p.add_argument("--epochs",type=int,default=10)
     p.add_argument("--bootstrap-epochs",type=int,default=1,help="Generated, kernel-verified proof-program curriculum before unassisted search")
     p.add_argument("--depth",type=int,default=2)
+    p.add_argument("--auto-curriculum",action="store_true",help="Generate and adapt the curriculum from unassisted outcomes, actual conjectures and certified knowledge; --epochs 0 runs continuously")
     p.add_argument("--family",choices=["logic","arithmetic","construction","object","refutation","mixed","research"],default="mixed")
     p.add_argument("--horizon",type=int,default=128,help="Maximum attempted expansions per task")
     p.add_argument("--seconds",type=float,default=60,help="Search deadline per task; in-flight Lean call may finish later")
@@ -107,6 +108,9 @@ def main():
     if args.checkpoint and args.model_dir:p.error("use --checkpoint or --model-dir, not both")
     if args.command=="pretrain" and min(args.epochs,args.count,args.depth,args.max_arity,args.validation_count,args.support_count,args.query_count)<1:
         p.error("pretraining requires positive counts, depth and arity")
+    if args.auto_curriculum and args.command!="train":p.error("automatic curriculum belongs to train")
+    if args.command=="train" and args.epochs<0:p.error("epochs must be nonnegative")
+    if args.command=="train" and args.epochs==0 and not args.auto_curriculum:p.error("continuous training requires --auto-curriculum")
     if args.command=="train" and (args.tasks or args.policy!="neural"):p.error("train uses autonomous tasks and neural policy")
     if args.command=="research" and bool(args.statement)==bool(args.tasks):p.error("research requires exactly one of --statement or --tasks")
     if args.statement and args.command!="research":p.error("--statement belongs to research")
@@ -153,8 +157,20 @@ def main():
                 state,won=env.expand(state,probe.submission(state.graph,len(state.path)))
                 assert state is not None and not won
                 state,won=env.expand(state,"all_goals exact True.intro")
+                assert won and env.questions
+                generated_question=env.questions[-1]
+                question_state=env.start(generated_question)
+                _,won=env.expand(question_state,"exact True.intro")
                 assert won
-                print(json.dumps({"lean_verified":True,"proof":proof,"native_probe":True,"probe_proof":state.path}),flush=True)
+                state=env.start(Task("True"))
+                term=Program(kind="discovery").emit("emit constant True.intro")
+                state,won=env.expand(state,term.submission(state.graph,len(state.path)))
+                assert state is not None and env.questions
+                discovery=env.questions[-1]
+                state=env.start(discovery)
+                _,won=env.expand(state,discovery.witness[0])
+                assert won
+                print(json.dumps({"generated_witness_task":discovery.statement,"generated_question":generated_question.statement,"lean_verified":True,"proof":proof,"native_probe":True,"probe_proof":state.path}),flush=True)
             finally: env.close()
             if args.component=="lean":return
     import torch
@@ -223,8 +239,14 @@ def main():
     args.output.mkdir(parents=True,exist_ok=True)
     if (args.output/"metrics.jsonl").exists():p.error("choose a fresh run directory")
     from search import run_batch
-    from learning import structure_batch,on_policy_update,train_witnesses,EventHistory
+    from learning import structure_batch,on_policy_update,train_witnesses,EventHistory,synthetic_update
     from catalog import Catalog
+    if args.auto_curriculum and checkpoint and args.library is None and not args.no_library:
+        source=checkpoint.get("training",{}).get("library_source")
+        if source:args.library=Path(source)
+    if args.auto_curriculum and checkpoint and args.catalog is None:
+        source=checkpoint.get("training",{}).get("catalog_source")
+        if source:args.catalog=Path(source)
     lib=Library(args.library,Catalog(args.catalog) if args.catalog else None)
     if lib.catalog and lib.catalog.metadata["toolchain"]!=toolchain:
         lib.close()
@@ -240,14 +262,30 @@ def main():
     event_path=args.output/"events.jsonl"
     sources=training.get("event_sources",[]) if args.command=="train" else []
     history=EventHistory([*sources,event_path]) if args.command=="train" else None
+    curriculum=None
+    if args.auto_curriculum:
+        from curriculum import Curriculum
+        curriculum=Curriculum(args.seed,training.get("curriculum"),lib.catalog.metadata["header"] if lib.catalog else "")
     envs=[]
     try:
         envs=[Environment(config,args.lean_timeout) for _ in range(args.workers)]
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             cursor=args.seed if args.command=="train" else args.seed+2**40
-            for epoch in range(args.epochs if args.command=="train" else 1):
+            from itertools import count
+            from collections import deque
+            epochs=count() if curriculum and args.epochs==0 else range(args.epochs if args.command=="train" else 1)
+            for epoch in epochs:
                 args.teacher=args.command=="train" and args.strategy=="frontier" and epoch<args.bootstrap_epochs
-                if args.statement:
+                if curriculum:
+                    if lib.catalog and "native_curriculum" not in curriculum.pending:
+                        names,curriculum.catalog_cursor=lib.catalog.curriculum_names(args.seed,curriculum.catalog_cursor,len(envs))
+                        futures=[pool.submit(env.seed_question,name,curriculum.header,curriculum.catalog_cursor+i)
+                                 for i,(env,name) in enumerate(zip(envs,names))]
+                        for future in futures:curriculum.offer(future.result(),seen)
+                    data,coordinates=curriculum.take(args.count,lib,seen,args.no_library)
+                    args.teacher=False
+                    round_keys={t.key for t in data}
+                elif args.statement:
                     header=args.header.read_text(encoding="utf8") if args.header else ""
                     data=[Task(args.statement,imports=header,name="human_problem",intent=args.intent)]
                 elif args.tasks:
@@ -268,11 +306,13 @@ def main():
                             data.append(task);local.add(task.key)
                         if len(data)==args.count:break
                     if len(data)!=args.count:raise RuntimeError("generated task space exhausted; increase depth or change family")
-                start=time.perf_counter();rows=[]
+                start=time.perf_counter();rows=[];recovery=[];synthetic=[]
                 if args.device.startswith("cuda"):torch.cuda.reset_peak_memory_stats(args.device)
-                for k in range(0,len(data),args.workers):
+                work=deque((data[k:k+args.workers],args.teacher) for k in range(0,len(data),args.workers))
+                while work:
+                    active,guided=work.popleft()
+                    args.teacher=guided
                     model.eval()
-                    active=data[k:k+args.workers]
                     args.actor_version=structure_updates+policy_updates
                     searches=run_batch(envs[:len(active)],active,model,args,pool,lib)
                     results=[s.result() for s in searches]
@@ -281,8 +321,19 @@ def main():
                         for s,result in zip(searches,results):
                             if s.proof is not None:
                                 result["certificate"]=str(export_discovery(s.task,s.proof,s.env.lemmas,args.output))
-                    rows.extend(results)
-                    append(args.output/"attempts.jsonl",results)
+                    if curriculum and guided:
+                        recovery.extend(results)
+                        append(args.output/"recovery.jsonl",results)
+                    else:
+                        rows.extend(results)
+                        append(args.output/"attempts.jsonl",results)
+                    if curriculum and guided:
+                        for search in searches:curriculum.offer(search.env.questions,seen,round_keys)
+                    if curriculum and not guided:
+                        curriculum.observe(searches,coordinates,seen,round_keys)
+                        if args.strategy=="frontier":
+                            failed=[s.task for s in searches if not s.proof and s.task.witness and not s.error and not s.rejection]
+                            if failed:work.append((failed,True))
                     historical=history.sample(len(active)) if history else []
                     append(event_path,(row for s in searches for row in s.event_rows()))
                     if history:
@@ -303,6 +354,12 @@ def main():
                             opt.zero_grad(set_to_none=True);loss.backward();opt.step()
                             structure_updates+=1
                         policy_updates+=train_witnesses(model,opt,searches,args,historical)
+                        if curriculum and not guided:
+                            specs=curriculum.synthetic_specs(active,coordinates)
+                            for i in range(0,len(specs),args.train_batch):
+                                stats=synthetic_update(model,opt,args,specs[i:i+args.train_batch])
+                                synthetic.append(stats)
+                                structure_updates+=1
                         for s in searches:
                             formal_proofs+=int(s.proof is not None)
                             seen.add(s.task.key)
@@ -318,8 +375,14 @@ def main():
                                       benchmark_exported=manifest["exported"],
                                       benchmark_input_coverage=len(rows)/total,
                                       benchmark_solve_rate=metric["solved"]/total)
-                metric.update(epoch=epoch,phase="bootstrap" if args.teacher else "search",thought_steps=sum(r["thought_steps"] for r in rows),construction_steps=sum(r["construction_steps"] for r in rows),operator_installs=sum(r["operator_installs"] for r in rows),probes=sum(r["probes"] for r in rows),refutation_probes=sum(r["refutation_probes"] for r in rows),teacher_steps=sum(r["teacher_steps"] for r in rows),exact_steps=sum(r["exact_steps"] for r in rows),neural_states=sum(r["neural_states"] for r in rows),library_size=len(lib.entries),abstraction_candidates=len(lib.patterns),seen=len(seen),peak_cuda_bytes=torch.cuda.max_memory_allocated(args.device) if args.device.startswith("cuda") else None)
+                metric.update(epoch=epoch,phase="auto_curriculum" if curriculum else "bootstrap" if args.teacher else "search",thought_steps=sum(r["thought_steps"] for r in rows),construction_steps=sum(r["construction_steps"] for r in rows),operator_installs=sum(r["operator_installs"] for r in rows),probes=sum(r["probes"] for r in rows),refutation_probes=sum(r["refutation_probes"] for r in rows),discoveries=sum(r["discoveries"] for r in rows),teacher_steps=sum(r["teacher_steps"] for r in rows),exact_steps=sum(r["exact_steps"] for r in rows),neural_states=sum(r["neural_states"] for r in rows),library_size=len(lib.entries),abstraction_candidates=len(lib.patterns),seen=len(seen),peak_cuda_bytes=torch.cuda.max_memory_allocated(args.device) if args.device.startswith("cuda") else None)
                 metric["replay_episodes"]=replay_episodes
+                if curriculum:
+                    metric["curriculum"]=curriculum.report()
+                    metric["guided_recovery"]={"attempted":len(recovery),"solved":sum(r["solved"] for r in recovery)}
+                    metric["synthetic_curriculum"]={"groups":sum(r["groups"] for r in synthetic),
+                        "group_loss":sum(r["group_loss"]*r["groups"] for r in synthetic)/max(1,sum(r["groups"] for r in synthetic)),
+                        "masked_edges":sum(r["masked"] for r in synthetic)}
                 metric.update(abstraction_attempted=sum(r["family"]=="abstraction" for r in rows),
                               abstraction_proved=sum(r["family"]=="abstraction" and r["solved"] for r in rows))
                 append(args.output/"metrics.jsonl",[metric])
@@ -330,6 +393,9 @@ def main():
                                     structure_updates=structure_updates,policy_updates=policy_updates,
                                     formal_proofs=formal_proofs,formal_evidence=metric,
                                     event_sources=[str(p) for p in history.paths],replay_episodes=replay_episodes)
+                    if curriculum:
+                        training.update(curriculum=curriculum.snapshot(),library_source=str((args.output/"library.jsonl").resolve()) if not args.no_library else None,
+                                        catalog_source=str(args.catalog.resolve()) if args.catalog else None)
                     torch.save(dict(arch=arch,model=model.state_dict(),optimizer=opt.state_dict(),
                                     seen=sorted(seen),training=training),args.output/"model.pt")
     finally:

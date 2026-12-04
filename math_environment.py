@@ -58,23 +58,56 @@ def generate(seed, depth, family="logic",max_arity=2):
                     intent="construct" if family=="object" else "prove")
     r = random.Random(seed)
     if family == "arithmetic":
-        n,m,k = (r.randrange(2**(depth+1)) for _ in range(3))
-        patterns = [
-            f"∀ x : Nat, x + {n} + {m} = x + ({n} + {m})",
-            f"∀ x : Nat, x + {n} = {n} + x",
-            f"∀ x y : Nat, x = y → x + {k} = y + {k}",
-            f"({n} + {m}) + {k} = {n} + ({m} + {k})",
-            f"∀ x : Nat, x * 0 + {n} = {n}",
-        ]
-        return Task(r.choice(patterns),name=str(seed),family=family)
+        # Generate a commutative expression from its actual operands; an
+        # independently ordered/reassociated expression is the new target.
+        # No table of prewritten algebra questions.
+        variables = [f"x{i}" for i in range(max_arity)]
+        terms = [r.choice(variables) if r.getrandbits(1) else
+                 str(r.getrandbits(depth)) for _ in range(depth+1)]
+        def associate(items):
+            pending = list(items)
+            r.shuffle(pending)
+            # An explicit binary expression tree with linear output traversal.
+            while len(pending)>1:
+                a,b = pending.pop(),pending.pop()
+                pending.append((a,b))
+                # Random insertion is unnecessary: a distinct shuffled order
+                # and independently chosen left/right order are sufficient.
+                if r.getrandbits(1):
+                    pending[-1]=(b,a)
+            stack, output = [pending[0]], []
+            while stack:
+                node = stack.pop()
+                if isinstance(node,tuple):
+                    stack.extend((")",node[1]," + ",node[0],"("))
+                else:
+                    output.append(node)
+            return "".join(output)
+        left,right=associate(terms),associate(terms)
+        # Structural equality itself remains valid; fresh generated tasks are
+        # deduplicated by the curriculum, not manually filtered by difficulty.
+        statement="∀ ("+" ".join(variables)+" : Nat), "+left+" = "+right
+        return Task(statement,name=str(seed),family=family,witness=("omega",))
     # Derive a proposition and a proof program together using a small grammar of
     # natural-deduction introductions. No library of human theorem examples.
     trace=[f"h{i}" for i in range(4)]
     atoms=tuple(trace)
     trace=[f"intro {v}" for v in atoms]
     def sample(n):
-        if n<=0:return r.choice(atoms)
-        return f"({sample(n-1)} {r.choice(('→','∧','∨'))} {sample(n-1)})"
+        # The budget counts actual connective occurrences, not tree height.
+        # Generate and emit in linear work with an explicit stack.
+        stack, output = [n], []
+        while stack:
+            item=stack.pop()
+            if isinstance(item,str):
+                output.append(item)
+            elif item<=0:
+                output.append(r.choice(atoms))
+            else:
+                left=r.randrange(item)
+                op=r.choice(("∧","∨","→"))
+                stack.extend((")",item-1-left,f" {op} ",left,"("))
+        return "".join(output)
     def derive(context,n):
         rule=r.choice(("hyp","intro","and","or")) if n>0 and context else ("hyp" if context else "intro")
         if rule=="hyp":
@@ -89,8 +122,9 @@ def generate(seed, depth, family="logic",max_arity=2):
             return f"({typ} → {body})"
         if rule=="and":
             trace.append("apply And.intro")
-            left=derive(context,n-1)
-            right=derive(context,n-1)
+            left_budget=r.randrange(n)
+            left=derive(context,left_budget)
+            right=derive(context,n-1-left_budget)
             return f"({left} ∧ {right})"
         side=r.choice(("left","right"))
         trace.append("apply Or.inl" if side=="left" else "apply Or.inr")
@@ -132,6 +166,7 @@ class Library:
     def __init__(self,path=None,catalog=None):
         self.catalog=catalog
         self.entries={}
+        self.by_header={}
         self.ordered=[]
         self.patterns={}
         self.abstractions=deque()
@@ -145,7 +180,7 @@ class Library:
             if patterns.exists():
                 for line in patterns.read_text(encoding="utf8").splitlines():
                     row=json.loads(line)
-                    self.patterns[pattern_signature(Graph.from_wire(row["graph"]))]=row
+                    self.patterns[(self.entries[row["sources"][0]].task.imports,pattern_signature(Graph.from_wire(row["graph"])))]=row
                     self.abstractions.extend(Task(**task) for task in row.get("proposals",()))
     def close(self):
         self.index.close()
@@ -154,7 +189,7 @@ class Library:
         key=lemma.task.key
         if key not in self.entries:
             if discover:
-                for other in self.retrieve(lemma.graph,self.entries,1):
+                for other in self.retrieve(lemma.graph,self.by_header.get(lemma.task.imports,{}),1):
                     a,b=lemma.graph,other.graph
                     if a.roots and b.roots:
                         # Anti-unify the target expression, not the goal handle or local names.
@@ -162,7 +197,7 @@ class Library:
                         bi=b.nodes[b.roots[0]].children[0]
                         pattern,holes=anti_unify(a,ai,b,bi)
                         if holes and len(pattern.nodes)>1:
-                            sig=pattern_signature(pattern)
+                            sig=(lemma.task.imports,pattern_signature(pattern))
                             if sig not in self.patterns:
                                 # Generate the joint abstraction first, then its
                                 # single-hole specializations. Both source sides
@@ -180,13 +215,14 @@ class Library:
                                     for group in groups:
                                         suffix=" ".join(map(str,group))
                                         proposals.append(Task(f"sl_abstract {source.name} {suffix}",
-                                                              name=f"{source.name}:{suffix}",family="abstraction",
+                                                              name=f"{source.name}:{suffix}",family="abstraction",imports=source.task.imports,
                                                               intent="construct" if source.task.intent=="construct" else "prove"))
                                 self.patterns[sig]=dict(graph=pattern.wire(),sources=[key,other.task.key],
                                                         status="syntactic_candidate",
                                                         proposals=[asdict(task) for task in proposals])
                                 self.abstractions.extend(proposals)
             self.entries[key]=lemma
+            self.by_header.setdefault(lemma.task.imports,{})[key]=lemma
             self.ordered.append(lemma)
             self.index.execute("INSERT INTO premises(key,body) VALUES (?,?)",(key," ".join(lemma.graph.features())))
     def take_abstractions(self,seen,limit):
@@ -199,7 +235,7 @@ class Library:
                 local.add(task.key)
         return tasks
     def add(self,task,proof,graph):
-        if not task.imports and not task.declaration and task.family!="external":
+        if not task.declaration and task.family!="external":
             self.insert(Lemma(task,tuple(proof),graph))
     def iter_retrieve(self,observation,available):
         if not available:return
@@ -299,17 +335,28 @@ class Environment:
         self.server.kill()
     def start(self,task,lemmas=()):
         self.task=task
+        self.questions=[]
         self.axioms=()
         self.verified_env=None
+        self.load_context(task.imports,lemmas)
+        response=self.run(Command(cmd=task.prefix("research_goal")+" := by sorry",env=self.base))
+        if errors(response) and task.family in ("abstraction","conjecture","discovery","proof_curriculum","native_curriculum"):
+            raise RejectedConjecture(str(response))
+        if errors(response) or len(getattr(response,"sorries",[]))!=1:
+            raise RuntimeError(str(response))
+        s=response.sorries[0]
+        return self.observe(s.proof_state,(s.goal,),())
+    def load_context(self,header,lemmas=()):
+        lemmas=tuple(lemma for lemma in lemmas if lemma.task.imports==header)
         # Incremental per-header certified environments; reuse only session-local handles.
         if not self.server.is_alive():
             self.server.restart()
             self.bases.clear()
-        if task.imports not in self.bases:
-            response=self.run(Command(cmd="import Lean\n"+task.imports+"\n"+LEAN_CORE))
+        if header not in self.bases:
+            response=self.run(Command(cmd="import Lean\n"+header+"\n"+LEAN_CORE))
             if errors(response):raise RuntimeError(str(response))
-            self.bases[task.imports]=(response.env,response.env,{},())
-        pure,base,accepted,installed=self.bases[task.imports]
+            self.bases[header]=(response.env,response.env,{},())
+        pure,base,accepted,installed=self.bases[header]
         keys=tuple(lemma.task.key for lemma in lemmas)
         # A shorter/different library intervention must start from the native
         # pure header; never inherit hidden declarations from another protocol.
@@ -324,16 +371,21 @@ class Environment:
                 if not errors(response) and not getattr(response,"sorries",[]):
                     base=response.env
                     accepted[lemma.task.key]=lemma
-            self.bases[task.imports]=(pure,base,accepted,keys)
+            self.bases[header]=(pure,base,accepted,keys)
         self.base=base
         self.lemmas=accepted
-        response=self.run(Command(cmd=task.prefix("research_goal")+" := by sorry",env=base))
-        if errors(response) and task.family=="abstraction":
-            raise RejectedConjecture(str(response))
-        if errors(response) or len(getattr(response,"sorries",[]))!=1:
-            raise RuntimeError(str(response))
-        s=response.sorries[0]
-        return self.observe(s.proof_state,(s.goal,),())
+
+    def seed_question(self,name,header,seed):
+        """Reuse the native proof-derived generator on an actual library body."""
+        self.task=Task("",imports=header)
+        self.questions=[]
+        self.load_context(header)
+        response=self.server.run(Command(cmd=f"#sl_curriculum {name} {seed}",env=self.base),
+                                 timeout=self.timeout)
+        if not errors(response):
+            self.collect_questions(response,"native_curriculum")
+        return tuple(self.questions)
+
     def export_declaration(self,name):
         # The caller supplies a trusted, fully qualified Lean declaration name.
         # Keep projection separate from proof-state transitions; no new theorem
@@ -364,10 +416,19 @@ class Environment:
         response=self.run(ProofStep(tactic="sl_observe",proof_state=handle))
         if errors(response):raise RuntimeError(str(response))
         return self.state_from_response(response,handle,goals,path)
-    def expand(self,state,action):
+    def collect_questions(self,response,source="discovery"):
+        for message in getattr(response,"messages",()) or ():
+            if "SLQUESTION:" in message.data:
+                data=json.loads(message.data.split("SLQUESTION:",1)[1])
+                witness=(data["witness"],) if "witness" in data else ()
+                self.questions.append(Task(data["statement"],imports=self.task.imports,
+                                           family=source if witness else "conjecture",
+                                           witness=witness,intent=data.get("intent","prove")))
+    def expand(self,state,action,derive_seed=None):
         response=self.run(ProofStep(tactic="sl_step "+action,proof_state=state.handle),allow_tactic_failure=True)
         if errors(response) or getattr(response,"proof_state",None) is None or response.proof_status.startswith("Error"):
             return None,False
+        self.collect_questions(response)
         path=state.path+(action,)
         if response.goals:
             return self.state_from_response(response,response.proof_state,response.goals,path),False
@@ -383,6 +444,13 @@ class Environment:
             return None,False
         self.axioms=tuple(m.data for m in audit.messages)
         self.verified_env=verified.env
+        if derive_seed is not None:
+            try:
+                question=self.server.run(Command(cmd=f"#sl_curriculum research_verified {derive_seed}",env=verified.env),timeout=self.timeout)
+                if not errors(question):self.collect_questions(question,"proof_curriculum")
+            except TimeoutError:
+                # Optional question generation cannot revoke a certified result.
+                pass
         return child,True
 
 

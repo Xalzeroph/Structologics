@@ -119,7 +119,7 @@ class Search:
         self.attempts = self.invalid = self.teacher_steps = 0
         self.exact_steps = self.neural_states = self.thought_steps = 0
         self.construction_steps = self.widen_steps = self.retrieval_pages = self.operator_installs = 0
-        self.probes = self.refutation_probes = 0
+        self.probes = self.refutation_probes = self.discoveries = 0
         self.proof = self.finished = self.error = self.stop_reason = self.rejection = None
         self.examples, self.decisions, self.events, self.sampled = [], [], [], []
         self.rejected_actions = {}
@@ -135,7 +135,7 @@ class Search:
 
     @staticmethod
     def kind(action):
-        return action.split(" ", 1)[0] if action in ("think", "more", "open", "open_operator", "open_probe", "open_refutation", "install", "submit") or action.startswith("emit ") else "native"
+        return action.split(" ", 1)[0] if action in ("think", "more", "open", "open_operator", "open_probe", "open_refutation", "open_discovery", "install", "submit") or action.startswith("emit ") else "native"
 
     def observe_cost(self, kind, elapsed):
         n, total = self.work.get(kind, (0, 0.))
@@ -186,7 +186,7 @@ class Search:
             self.thought_steps += 1
         elif kind == "more":
             self.widen_steps += 1
-        elif kind in ("open", "open_operator", "open_probe", "open_refutation", "install", "emit"):
+        elif kind in ("open", "open_operator", "open_probe", "open_refutation", "open_discovery", "install", "emit"):
             self.construction_steps += 1
         else:
             self.attempts += 1
@@ -246,6 +246,9 @@ class Search:
                    "value": d.value, "score_seconds": d.cost}
         for event in self.events:
             yield {**context, **event}
+        for task in getattr(self.env,"questions",()):
+            from dataclasses import asdict
+            yield {**context,"type":"generated_question","problem":asdict(task)}
         yield {**context, "type": "terminal", "solved": self.proof is not None,
                "error": self.error, "rejection": self.rejection, "seconds": self.finished-self.started,
                "winner": [self.winner.decision.id,self.winner.index] if self.winner else None}
@@ -264,7 +267,7 @@ class Search:
                     steps=self.attempts, invalid=self.invalid, widen_steps=self.widen_steps,
                     thought_steps=self.thought_steps, construction_steps=self.construction_steps,
                     operator_installs=self.operator_installs, probes=self.probes,
-                    refutation_probes=self.refutation_probes,
+                    refutation_probes=self.refutation_probes, discoveries=self.discoveries,
                     retrieval_pages=self.retrieval_pages, resource_steps=self.resource_steps,
                     seconds=max(0., end-self.started), error=self.error, stop_reason=self.stop_reason,
                     teacher_steps=self.teacher_steps, exact_steps=self.exact_steps, neural_states=self.neural_states,
@@ -289,7 +292,7 @@ def initial_page(s, node, library, previous=None):
 def prepare(s, node, program, page):
     graph = page.graph
     if program is None:
-        candidates = (*actions(node, page.active), "open", "open_operator", "open_probe", "open_refutation", "think")
+        candidates = (*actions(node, page.active), "open", "open_operator", "open_probe", "open_refutation", "open_discovery", "think")
         if not node.path and s.task.statement.startswith("sl_abstract "):
             candidates += ("exact sl_lift " + s.task.statement.removeprefix("sl_abstract "),)
         if s.args.teacher:
@@ -435,7 +438,7 @@ def run_batch(envs, tasks, model, args, pool, library):
             event = s.pop()
             action = event.decision.candidates[event.index]
             kind = s.kind(action)
-            if kind in ("think", "more", "open", "open_operator", "open_probe", "open_refutation", "install", "emit"):
+            if kind in ("think", "more", "open", "open_operator", "open_probe", "open_refutation", "open_discovery", "install", "emit"):
                 started = time.perf_counter()
                 node, program, page = event.node, event.program, event.page
                 if kind == "more":
@@ -445,8 +448,8 @@ def run_batch(envs, tasks, model, args, pool, library):
                     program = Program()
                 elif kind == "open_operator":
                     program = Program.operator()
-                elif kind in ("open_probe", "open_refutation"):
-                    program = Program(kind="probe" if kind == "open_probe" else "refutation")
+                elif kind in ("open_probe", "open_refutation", "open_discovery"):
+                    program = Program(kind=kind.removeprefix("open_"))
                 elif kind == "install":
                     page = page.install(program)
                     program = None
@@ -461,7 +464,9 @@ def run_batch(envs, tasks, model, args, pool, library):
                 if kind == "submit":
                     s.probes += int(event.program.kind == "probe")
                     s.refutation_probes += int(event.program.kind == "refutation")
-                dispatch(s, event, s.env.expand, event.node, submitted)
+                    s.discoveries += int(event.program.kind == "discovery")
+                dispatch(s, event, s.env.expand, event.node, submitted,
+                         int(s.task.key[:16],16) if s.args.auto_curriculum else None)
     if library.catalog:
         library.catalog.clear_active_graphs()
     return searches

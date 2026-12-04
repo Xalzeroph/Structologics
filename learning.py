@@ -88,6 +88,38 @@ def measure(model, args, seed, depth, arity):
     return dict(count=total, loss=loss/total, accuracy=correct/total)
 
 
+def synthetic_update(model, opt, args, specifications):
+    """One shared synthetic learning operation for fixed and adaptive courses."""
+    graphs, problems, groups = [], [], []
+    for seed, depth, arity in specifications:
+        graphs.append(generate_structure(seed,depth,arity))
+        problem=generate_problem(seed,depth,arity)
+        problems.append(problem)
+        groups.append(induction_group(problem,seed,args.support_count,args.query_count))
+    tasks=[problem.task() for problem in problems]
+    model.train()
+    with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
+                        enabled=args.device.startswith("cuda") and torch.cuda.is_bf16_supported()):
+        result=structure_batch(model,graphs)
+        decision_loss, decision_correct, decision_count, _=choice_batch(model,tasks)
+        group_loss, group_correct, group_count=group_batch(model,groups)
+        terms=[decision_loss*decision_count,group_loss*group_count]
+        count=0
+        if result is not None:
+            loss,matches,count=result
+            terms.append(loss*count)
+        else:
+            loss=decision_loss.new_zeros(())
+            matches=decision_correct.new_zeros(())
+        objective=torch.stack(terms).sum()/(count+decision_count+group_count)
+    opt.zero_grad(set_to_none=True)
+    objective.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(),1.)
+    opt.step()
+    return dict(masked=count, structure_loss=loss.detach().item(), structure_correct=matches.item(),
+                construction_count=decision_count,construction_correct=decision_correct.item(),
+                groups=group_count,group_loss=group_loss.detach().item(),group_correct=group_correct.item())
+
 def pretrain(model, opt, args, arch, checkpoint):
     args.output.mkdir(parents=True, exist_ok=True)
     metrics = args.output/"metrics.jsonl"
@@ -134,33 +166,16 @@ def pretrain(model, opt, args, arch, checkpoint):
         for i in range(0, args.count, args.train_batch):
             n = min(args.train_batch, args.count-i)
             seeds = [(args.seed << 32)+offset+epoch*args.count+i+j for j in range(n)]
-            graphs = [generate_structure(seed, args.depth, args.max_arity) for seed in seeds]
-            problems = [generate_problem(seed,args.depth,args.max_arity) for seed in seeds]
-            tasks = [problem.task() for problem in problems]
-            groups = [induction_group(problem,seed,args.support_count,args.query_count)
-                      for problem,seed in zip(problems,seeds)]
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                enabled=args.device.startswith("cuda") and torch.cuda.is_bf16_supported()):
-                result = structure_batch(model, graphs)
-                decision_loss, decision_correct, decision_count, _ = choice_batch(model, tasks)
-                group_loss, _, group_count = group_batch(model,groups)
-            if result is None:
-                continue
-            loss, matches, count = result
-            opt.zero_grad(set_to_none=True)
-            ((count*loss+decision_count*decision_loss+group_count*group_loss)
-             /(count+decision_count+group_count)).backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
-            opt.step()
+            result=synthetic_update(model,opt,args,[(seed,args.depth,args.max_arity) for seed in seeds])
             updates += 1
             examples += n
-            masked_edges += count
-            construction_examples += decision_count
-            induction_groups += group_count
-            construction_correct += decision_correct.item()
-            loss_sum += loss.item()*count
-            correct += matches.item()
-            total += count
+            masked_edges += result["masked"]
+            construction_examples += result["construction_count"]
+            induction_groups += result["groups"]
+            construction_correct += result["construction_correct"]
+            loss_sum += result["structure_loss"]*result["masked"]
+            correct += result["structure_correct"]
+            total += result["masked"]
         evidence = report(epoch, time.perf_counter()-start, loss_sum/total, correct/total,
                           construction_correct/(args.count))
         training = {**previous, "stage": "synthetic_structure",

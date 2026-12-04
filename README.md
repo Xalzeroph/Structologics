@@ -16,6 +16,24 @@ One recurrent contextual operator network, one native mathematical environment, 
 
 Measured V19 evidence: 1,024 finite induction groups, joint held-out loss 3.882 to 1.355; independent finite derivations 39/64 versus uniform 15/64; 19/20 independently generated Lean tasks certified without teacher or learned proof library; 6/8 automatically proposed abstractions certified after bootstrap. Sampled policy training completed but certified only 1/8 tasks. The network installed a generated operator during sampled exploration. See DESIGN.md section 12 for precise protocols, failures and remaining implementation scope. These are integration and small generated-task results, not full public benchmark performance or proof of ideal mathematical intelligence.
 
+## Autonomous curriculum
+
+Start from random weights with automatically generated mathematical problems:
+
+```powershell
+.\.venv\Scripts\structologics.exe train --auto-curriculum --device cuda --epochs 0 --output runs/autonomous
+```
+
+Resume the complete course with a fresh run directory:
+
+```powershell
+.\.venv\Scripts\structologics.exe train --auto-curriculum --device cuda --epochs 0 --checkpoint runs/autonomous/model.pt --output runs/autonomous-next
+```
+
+Difficulty coordinates grow from unassisted native results. The system generates fresh structures, learns shared laws, creates conjectures, derives questions from actual proof terms and discovers abstractions from its certified library. Failed tasks with known generated witnesses can receive separate guided recovery. Use the existing --catalog and --lean-project options to expose a broader native mathematical library; no manually constructed question corpus is required. Each round saves model, optimizer, course state, event history and certified knowledge.
+
+V20 evidence includes 15 automatically offered proof-derived questions, six of eight attempted proof-derived exercises independently certified without witness guidance, and a successful native-catalog-derived exercise. This is a functioning automatic curriculum, not proof of progress to arbitrary unsolved mathematics.
+
 ## Storage and runtime ownership
 
 Both official CLI entry points configure a single project-local cache root before
