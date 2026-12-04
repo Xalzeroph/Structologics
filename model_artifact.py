@@ -14,7 +14,8 @@ def export_checkpoint(checkpoint_path, output):
     arch = checkpoint["arch"]
     model = Policy(**arch)
     model.load_state_dict(checkpoint["model"])
-    training = checkpoint.get("training", {"stage": "unrecorded"})
+    training = {key: value for key, value in checkpoint.get("training", {"stage": "unrecorded"}).items()
+                if key != "event_sources"}
     output.mkdir(parents=True, exist_ok=True)
     weights = output/"model.safetensors"
     save_file({k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()},
@@ -22,7 +23,7 @@ def export_checkpoint(checkpoint_path, output):
     with weights.open("rb") as f:
         from hashlib import file_digest
         digest = file_digest(f, "sha256").hexdigest()
-    config = {"architecture": "Structologics RSLN", "arch": arch,
+    config = {"architecture": "Structologics V19 contextual RSLN", "arch": arch,
               "package_version": version("structologics"),
               "parameters": sum(p.numel() for p in model.parameters()),
               "weight_sha256": digest, "training": training}
@@ -46,7 +47,7 @@ Structure-native mathematical research prototype.
 - Weight format: SafeTensors
 - SHA-256: `{digest}`
 
-The model is a recurrent graph policy and structural relation completion model,
+The model is a recurrent contextual operator policy and structural completion model,
 not a language model. It requires the matching Structologics implementation and
 native mathematical graph input. A synthetic-structure checkpoint does not imply
 Lean proof competence, autonomous mathematical discovery, or performance on

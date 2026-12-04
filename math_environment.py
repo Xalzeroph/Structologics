@@ -226,52 +226,54 @@ class Library:
                 f.write(json.dumps(x,ensure_ascii=False)+"\n")
         pending.replace(patterns)
 
-def actions(state,lemmas=()):
-    """Use exact reductions and native structural construction references."""
-    graph=state.graph
-    name_counts=Counter(n for n in graph.locals if n.isidentifier())
-    names=tuple(n for n,c in name_counts.items() if c==1)
-    goal=graph.nodes[graph.roots[0]]
-    target_id=goal.children[0]
-    target=graph.nodes[target_id]
-    fresh="h"+str(len(state.path))
-    while fresh in name_counts:fresh+="_"
-    for local_id in goal.children[1:]:
-        local=graph.nodes[local_id]
-        name=local.label.split(":",1)[0]
-        if local.kind=="local" and local.children[0]==target_id and name_counts[name]==1:
-            return ("exact "+name,)
-    if not state.path and len(graph.roots)==1 and target.kind=="forall":
+def actions(state, lemmas=()):
+    """Finite native method references, not a closed construction language.
+
+    The open Program grammar is entered by search independently of these
+    optional native methods. A recognized exact certificate is a candidate,
+    not an oracle route or compulsory action.
+    """
+    graph = state.graph
+    goal = graph.nodes[graph.roots[0]]
+    target_id = goal.children[0]
+    target = graph.nodes[target_id]
+    counts = Counter(graph.locals)
+    fresh = "h" + str(len(state.path))
+    while fresh in counts:
+        fresh += "_"
+    result = ["assumption", "rfl", "decide", "contradiction", "simp",
+              "exact default", "infer_instance", "solve_by_elim", "omega"]
+    if target.kind == "forall":
+        result.append("intro " + fresh)
+    for i in range(len(graph.locals)):
+        result.extend((f"exact (sl_local {i})", f"apply (sl_local {i})"))
+    for name in state.eliminable:
+        if counts[name] == 1 and name.isidentifier():
+            result.extend((f"cases {name}", f"induction {name}"))
+    result.extend("apply " + graph.nodes[i].label for i in graph.roots
+                  if graph.nodes[i].kind == "premise")
+    # The existing exact algorithm is reusable through this native contract.
+    if len(graph.roots) == 1 and not state.path:
         from construction import horn_certificate
-        cert=horn_certificate(graph,target_id)
-        if cert:return (cert,)
-    if target.kind=="forall":return ("intro "+fresh,)
-    i=target_id
-    args=[]
-    while graph.nodes[i].kind=="app":
-        i,arg=graph.nodes[i].children
-        args.append(arg)
-    n=graph.nodes[i]
-    if not state.path and len(graph.roots)==1 and n.kind=="const" and n.label.split(":",1)[0]=="Not" and len(args)==1:
-        from construction import horn_certificate
-        cert=horn_certificate(graph,args[0],refute=True)
-        if cert:return (cert,)
-    if n.kind=="const" and n.label.split(":",1)[0]=="Eq" and len(args)>=2 and args[0]==args[1]:
-        return ("rfl",)
-    result=["apply "+graph.nodes[i].label for i in graph.roots if graph.nodes[i].kind=="premise"]
-    result.extend(("assumption","rfl","intro "+fresh,"decide","contradiction","simp",
-                   "exact default","infer_instance","solve_by_elim"))
-    result.extend("apply "+n for n in names)
-    eliminable=set(state.eliminable)
-    result.extend(f"{op} {n}" for n in names if n in eliminable for op in ("cases","induction"))
-    if any(n.kind=="const" and n.label.split(":",1)[0]=="Nat" for n in graph.nodes):
-        result.append("omega")
+        if target.kind == "forall":
+            cert = horn_certificate(graph, target_id)
+        else:
+            head, operands = target_id, []
+            while graph.nodes[head].kind == "app":
+                head, arg = graph.nodes[head].children
+                operands.append(arg)
+            node = graph.nodes[head]
+            cert = (horn_certificate(graph, operands[0], refute=True)
+                    if node.kind == "const" and node.label.split(":", 1)[0] == "Not"
+                    and len(operands) == 1 else None)
+        if cert:
+            result.append(cert)
     result.extend(premise_actions(lemmas))
     return tuple(dict.fromkeys(result))
 
 
 def premise_actions(lemmas):
-    return tuple(dict.fromkeys("apply "+l.name for l in lemmas))
+    return tuple(dict.fromkeys("apply " + l.name for l in lemmas))
 
 
 def errors(response):
@@ -306,18 +308,23 @@ class Environment:
         if task.imports not in self.bases:
             response=self.run(Command(cmd="import Lean\n"+task.imports+"\n"+LEAN_CORE))
             if errors(response):raise RuntimeError(str(response))
-            base=response.env
-            self.bases[task.imports]=(base,{},0)
-        base,accepted,cursor=self.bases[task.imports]
-        # The shared library is append-only during a run; each worker consumes
-        # the suffix it has not installed, rather than rescanning all entries.
-        for lemma in lemmas[cursor:]:
-            response=self.run(Command(cmd=lemma.source,env=base))
-            cursor+=1
-            if not errors(response) and not getattr(response,"sorries",[]):
-                base=response.env
-                accepted[lemma.task.key]=lemma
-            self.bases[task.imports]=(base,accepted,cursor)
+            self.bases[task.imports]=(response.env,response.env,{},())
+        pure,base,accepted,installed=self.bases[task.imports]
+        keys=tuple(lemma.task.key for lemma in lemmas)
+        # A shorter/different library intervention must start from the native
+        # pure header; never inherit hidden declarations from another protocol.
+        if not keys:
+            base,accepted,installed=pure,{},()
+        else:
+            if keys[:len(installed)]!=installed:
+                base,accepted,installed=pure,{},()
+            accepted=accepted.copy()
+            for lemma in lemmas[len(installed):]:
+                response=self.run(Command(cmd=lemma.source,env=base))
+                if not errors(response) and not getattr(response,"sorries",[]):
+                    base=response.env
+                    accepted[lemma.task.key]=lemma
+            self.bases[task.imports]=(pure,base,accepted,keys)
         self.base=base
         self.lemmas=accepted
         response=self.run(Command(cmd=task.prefix("research_goal")+" := by sorry",env=base))

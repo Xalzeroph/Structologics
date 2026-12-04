@@ -25,6 +25,22 @@ class Graph:
     def from_wire(cls,x):
         return cls(tuple(Node(k,v,tuple(c)) for k,v,c in x["nodes"]),tuple(x["roots"]),tuple(x.get("locals",())))
 
+    def restrict(self, roots):
+        """Project a finite dependency-closed view, preserving exact identity."""
+        roots = tuple(roots)
+        needed, pending = set(), list(roots)
+        while pending:
+            i = pending.pop()
+            if i not in needed:
+                needed.add(i)
+                pending.extend(self.nodes[i].children)
+        builder, mapping = Builder(), {}
+        for i, node in enumerate(self.nodes):
+            if i in needed:
+                mapping[i] = builder.add(node.kind, node.label,
+                                         tuple(mapping[c] for c in node.children))
+        return builder.graph(tuple(mapping[r] for r in roots))
+
     def telescope(self, index):
         """Syntactic domain telescope and codomain of a native function type."""
         domains=[]
@@ -155,3 +171,199 @@ def sample_graph():
     h=b.add("local","h",(p,))
     g=b.add("goal","g",(p,h))
     return b.graph((g,),("h",))
+
+class CellIndex:
+    """Derived collision-free contextual identities shared by a branch prefix.
+
+    Interning uses exact tuple equality. Child IDs are already interned, so
+    construction and alignment are linear in the represented nodes/incidences.
+    The index is append-only; branches may share it without sharing mutable H.
+    """
+    __slots__ = ("keys",)
+
+    def __init__(self):
+        self.keys = {}
+
+    def intern(self, key):
+        return self.keys.setdefault(key, len(self.keys))
+
+    def graph(self, graph):
+        base, counts = [], {}
+        for node in graph.nodes:
+            key = self.intern(("node", node.kind, node.label,
+                               tuple(base[c] for c in node.children)))
+            base.append(key)
+            counts[key] = counts.get(key, 0) + 1
+        duplicates = {i: [] for i, key in enumerate(base) if counts[key] > 1}
+        if not duplicates:
+            return base
+        for i, node in enumerate(graph.nodes):
+            for slot, child in enumerate(node.children):
+                if child in duplicates:
+                    duplicates[child].append((base[i], slot))
+        seen = {}
+        for i, owners in duplicates.items():
+            owner = (base[i], tuple(owners))
+            ordinal = seen.get(owner, 0)
+            seen[owner] = ordinal + 1
+            base[i] = self.intern(("occurrence", owner, ordinal))
+        return base
+
+@dataclass(frozen=True, slots=True)
+class Program:
+    """One open contextual constructor for native terms and neural circuits.
+
+    Native typing is Lean-owned. Circuit descriptors use the shared learned
+    value-path matrices, exact source references and explicitly bound domains.
+    """
+    tokens: tuple = ()
+    pending: tuple = (("term", 0),)
+    kind: str = "native"
+
+    @classmethod
+    def operator(cls):
+        return cls((), (("operator", 0),), "operator")
+
+    @staticmethod
+    def slots(kind, d):
+        term, nested, num = ("term", d), ("term", d+1), ("number", d)
+        op, bound, domain = ("operator", d), ("operator", d+1), ("domain", d)
+        return {
+            "app": (term, term), "lambda": (nested,),
+            "typed_lambda": (term, nested), "forall": (term, nested),
+            "let": (term, nested), "typed_let": (term, term, nested),
+            "sort": (num,), "literal": (num,), "projection": (term, num),
+            "decimal": (num,), "map": (op,), "map_bound": (op,),
+            "merge": (op, op), "bind": (domain, bound), "union": (domain, domain),
+        }.get(kind, ())
+
+    def choices(self, graph):
+        mode, depth = self.pending[0]
+        if mode == "number":
+            return tuple(f"emit {op} {digit}" for op in ("digit", "decimal") for digit in range(10))
+        if mode == "domain":
+            return ("emit union", *(f"emit domain {i}" for i in range(len(graph.nodes))))
+        if mode == "operator":
+            return ("emit merge", "emit bind",
+                    *(f"emit {op} {i}" for op in ("source", "map")
+                      for i in range(len(graph.nodes))),
+                    *(f"emit {op} {i}" for op in ("source_bound", "map_bound")
+                      for i in range(depth)))
+        choices = ["emit " + op for op in (
+            "app", "lambda", "typed_lambda", "forall", "let", "typed_let",
+            "sort", "literal", "projection")]
+        if self.tokens:
+            choices.append("emit hole")
+        choices.extend(f"emit local {i}" for i in range(len(graph.locals)))
+        choices.extend(f"emit bound {i}" for i in range(depth))
+        names = dict.fromkeys(
+            n.label.split(":", 1)[0] if n.kind == "const" else n.label
+            for n in graph.nodes if n.kind in ("const", "premise", "declaration"))
+        choices.extend("emit constant " + name for name in names if name)
+        return tuple(choices)
+
+    def emit(self, action):
+        _, _, atom = action.partition(" ")
+        kind, _, value = atom.partition(" ")
+        _, d = self.pending[0]
+        return Program(self.tokens + ((kind, value, d),),
+                       self.slots(kind, d) + self.pending[1:], self.kind)
+
+    def observe(self, graph, install=False):
+        b = Builder()
+        b.nodes = list(graph.nodes)
+        b.index = {n: i for i, n in enumerate(graph.nodes)}
+        locals_ = graph.nodes[graph.roots[0]].children[1:]
+        constants = {}
+        for i, node in enumerate(graph.nodes):
+            if node.kind in ("const", "premise", "declaration"):
+                name = node.label.split(":", 1)[0] if node.kind == "const" else node.label
+                constants.setdefault(name, i)
+        # The exact tree retains ordered operands, not just a flat token bag.
+        stack = [b.add("pending_slot", f"{mode}:{depth}")
+                 for mode, depth in reversed(self.pending)]
+        for kind, value, depth in reversed(self.tokens):
+            children = tuple(stack.pop() for _ in self.slots(kind, depth))
+            if self.kind == "operator":
+                refs = (int(value),) if kind in ("source", "map", "domain") else ()
+                label = value if kind in ("source_bound", "map_bound") else ""
+                stack.append(b.add("cog_" + kind, label, refs + children))
+            else:
+                refs = ((locals_[int(value)],) if kind == "local" else
+                        (constants[value],) if kind == "constant" and value in constants else ())
+                node_kind = "app" if kind == "app" else "syntax"
+                label = f"{kind}:{depth}" if refs else f"{kind}:{value}:{depth}"
+                stack.append(b.add(node_kind, label, refs + children))
+        root = b.add("cognitive" if install else "program", self.kind, (stack.pop(),))
+        return b.graph(tuple(dict.fromkeys((*graph.roots, root))), graph.locals)
+
+    def submission(self, graph, step):
+        """Submit an ordinary term, or open a native subgoal for a conjecture.
+
+        A probe is an actual proof obligation; its addition is not evidence
+        that its statement holds. Lean owns the resulting continuation.
+        """
+        term = self.render()
+        if self.kind == "native":
+            return "refine " + term
+        name = f"sl_probe_{step}"
+        names = set(graph.locals)
+        while name in names:
+            name += "_"
+        if self.kind == "refutation":
+            term = f"Not ({term})"
+        return f"have {name} : {term} := ?_"
+
+    def render(self):
+        """Linear output traversal of a complete finite native prefix."""
+        tokens = iter(self.tokens)
+        output, stack = [], [None]
+        while stack:
+            part = stack.pop()
+            if part is not None:
+                output.append(part)
+                continue
+            op, value, depth = next(tokens)
+            binder = f"sl_b{depth}"
+            pieces = {
+                "app": ("(", None, " ", None, ")"),
+                "lambda": (f"(fun {binder} => ", None, ")"),
+                "typed_lambda": (f"(fun ({binder} : ", None, ") => ", None, ")"),
+                "forall": (f"(forall ({binder} : ", None, "), ", None, ")"),
+                "let": (f"(let {binder} := ", None, "; ", None, ")"),
+                "typed_let": (f"(let {binder} : ", None, " := ", None, "; ", None, ")"),
+                "sort": ("(Sort ", None, ")"),
+                "literal": ("(", None, ")"),
+                "projection": ("(", None, ").", None),
+                "decimal": (value, None),
+                "digit": (value,), "hole": ("?_",),
+                "local": (f"(sl_local {value})",),
+                "bound": (f"sl_b{value}",), "constant": (value,),
+            }[op]
+            stack.extend(reversed(pieces))
+        return "".join(output)
+
+
+def carry_circuits(graph, previous):
+    """Copy only observed circuit dependencies into a new native context.
+
+    Old observed locals are informational cells, never new legal local terms.
+    """
+    roots = [i for i in previous.roots if previous.nodes[i].kind == "cognitive"]
+    if not roots:
+        return graph
+    needed, stack = set(), roots.copy()
+    while stack:
+        i = stack.pop()
+        if i in needed:
+            continue
+        needed.add(i)
+        stack.extend(previous.nodes[i].children)
+    b = Builder()
+    b.nodes = list(graph.nodes)
+    b.index = {n: i for i, n in enumerate(graph.nodes)}
+    mapping = {}
+    for i, node in enumerate(previous.nodes):
+        if i in needed:
+            mapping[i] = b.add(node.kind, node.label, tuple(mapping[c] for c in node.children))
+    return b.graph(tuple(dict.fromkeys((*graph.roots, *(mapping[i] for i in roots)))), graph.locals)

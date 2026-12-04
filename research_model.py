@@ -1,113 +1,269 @@
-"""RSLN: shared relation attention, global cognition and structural pointers."""
-import hashlib
+"""Single recurrent contextual contraction; exact identities are not embeddings."""
+from dataclasses import dataclass
 import math
 import random
 
 import torch
 from torch import nn
 from torch.nn import functional as F
-from itertools import groupby
+
+from structural_core import CellIndex
 
 
-def feature(value, buckets):
-    # Opaque feature IDs are neural features, never formal identity.
-    return 1 + int.from_bytes(hashlib.blake2b(value.encode(), digest_size=8).digest(),
-                              "little") % (buckets-1)
+# Finite incidence grammar, not a mathematical vocabulary.
+ROLES = {name: i for i, name in enumerate((
+    "parent", "slot", "operand", "argument", "next", "previous",
+    "binding", "bound", "root", "frame", "candidate", "query",
+    "operator", "application", "domain", "parameter", "codomain", "result",
+))}
+ROLE_COUNT = len(ROLES)
+
+
+@dataclass(slots=True)
+class Frame:
+    index: CellIndex
+    identities: tuple
+    h: torch.Tensor
 
 
 class CognitiveBlock(nn.Module):
-    """One shared object/relationship transition; explicit edges stay sparse."""
-    def __init__(self, width, heads):
+    """One score measure for global soft fusion and hard reference selection."""
+    def __init__(self, width, heads, ff):
         super().__init__()
         self.heads = heads
         self.head_dim = width // heads
         self.norm = nn.RMSNorm(width)
-        self.qkv = nn.Linear(width, 3*width, bias=False)
-        self.endpoints = nn.Linear(width, 2*width, bias=False)
-        self.edge_norm = nn.RMSNorm(width)
-        self.edge_gate = nn.Parameter(torch.zeros(width))
-        self.edge_key = nn.Parameter(torch.ones(width))
-        self.edge_value = nn.Parameter(torch.ones(width))
+        self.anchor = nn.Linear(width, width, bias=False)
+        self.qkv = nn.Linear(width, 3 * width, bias=False)
+        self.modulate = nn.Linear(width, width, bias=False)
         self.out = nn.Linear(width, width, bias=False)
-        self.count_projection = nn.Linear(1, width, bias=False)
-        self.global_norm = nn.RMSNorm(width)
-        self.global_attention = nn.MultiheadAttention(width, heads, batch_first=True)
+        self.role_key = nn.Embedding(ROLE_COUNT, width)
+        self.role_value = nn.Embedding(ROLE_COUNT, width)
+        self.role_bias = nn.Embedding(ROLE_COUNT, heads)
         self.ffnorm = nn.RMSNorm(width)
-        self.up = nn.Linear(width, 8*width, bias=False)
-        self.down = nn.Linear(4*width, width, bias=False)
-        self.anchor_gate = nn.Parameter(torch.zeros(width))
-        self.object_gate = nn.Parameter(torch.zeros(width))
+        self.up = nn.Linear(width, 2 * ff, bias=False)
+        self.down = nn.Linear(ff, width, bias=False)
+        nn.init.normal_(self.role_key.weight)
+        nn.init.normal_(self.role_value.weight)
+        nn.init.zeros_(self.role_bias.weight)
+        nn.init.xavier_uniform_(self.modulate.weight)
 
-    def forward(self, h, z, anchor, role_anchor, src, dst, degree, packed_index, padding):
-        n, width = h.shape
-        # The exact graph is an immutable anchor, not an overwritten latent.
-        previous = h
-        hn = self.norm(h)
-        if src.numel():
-            left, right = self.endpoints(hn).chunk(2, dim=-1)
-            # Distinct edge states are updated from their ordered endpoints
-            # and previous state. No dense all-pair or triangle tensor.
-            proposal = F.silu(left[src] + right[dst] + role_anchor + self.edge_norm(z))
-            z = torch.lerp(z, proposal, self.edge_gate.sigmoid().to(z.dtype))
-            q, k, v = self.qkv(hn).reshape(n, 3, self.heads,
-                                           self.head_dim).unbind(1)
-            normalized = self.edge_norm(z)
-            rk = (normalized*self.edge_key).reshape(-1,self.heads,self.head_dim)
-            rv = (normalized*self.edge_value).reshape_as(rk)
-            score = ((q[dst]*(k[src]+rk)).sum(-1).float()
-                     / math.sqrt(self.head_dim))
-            destinations = dst[:, None].expand_as(score)
-            maxima = score.new_full((n, self.heads), -torch.inf)
-            maxima.scatter_reduce_(0, destinations, score.detach(),
-                                   reduce="amax", include_self=True)
-            weight = (score - maxima[dst]).exp()
-            total = score.new_zeros((n, self.heads)).scatter_add_(0, destinations, weight)
-            weight = (weight / total[dst]).to(v.dtype)
-            messages = (v[src]+rv)*weight.unsqueeze(-1)
-            agg = messages.new_zeros((n, self.heads, self.head_dim))
-            agg = agg.index_add(0, dst, messages).reshape(n, width)
-            # Degree is independent of softmax normalization, preserving
-            # multiplicity information even for identical incoming messages.
-            h = h + self.out(agg) + self.count_projection(degree.to(h.dtype))
-        x = self.global_norm(h)
-        packed = x.new_zeros(padding.numel(), width).index_copy(
-            0, packed_index, x).reshape(*padding.shape, width)
-        read = self.global_attention(packed, packed, packed,
-                                     key_padding_mask=padding,
-                                     need_weights=False)[0]
-        h = h + read.reshape(-1, width).index_select(0, packed_index)
-        gate, value = self.up(self.ffnorm(h)).chunk(2, dim=-1)
-        proposal = h + self.down(F.silu(gate)*value)
-        # Learned per-channel residual update and access to immutable input.
-        h = torch.lerp(anchor, proposal, self.anchor_gate.sigmoid().to(h.dtype))
-        return torch.lerp(previous, h, self.object_gate.sigmoid().to(h.dtype)), z
+    def project(self, h, anchor):
+        x = self.norm(h + self.anchor(anchor))
+        q, k, v = self.qkv(x).reshape(
+            -1, 3, self.heads, self.head_dim).unbind(1)
+        return x, q, k, v
+
+    def role_score(self, q, role):
+        rk = self.role_key(role).reshape(-1, self.heads, self.head_dim)
+        return (q * rk).sum(-1).float() / math.sqrt(self.head_dim) + self.role_bias(role).float()
+
+    def forward(self, h, anchor, src, dst, role, operator, packed_index,
+                padding, circuits, row_offsets):
+        _, width = h.shape
+        x, q, k, v = self.project(h, anchor)
+        batch, size = padding.shape
+
+        def pack(z):
+            return z.new_zeros((batch * size, self.heads, self.head_dim)).index_copy(
+                0, packed_index, z).reshape(batch, size, self.heads, self.head_dim)
+
+        pq, pk, pv = map(pack, (q, k, v))
+        receiver, sender = packed_index[dst], packed_index[src]
+        # Every receiver still reads its complete active source domain.
+        # Partition receivers by available workspace, not by semantic locality.
+        tile = size
+        if h.is_cuda:
+            free = torch.cuda.mem_get_info(h.device)[0]
+            available = free + torch.cuda.memory_reserved(h.device) - torch.cuda.memory_allocated(h.device)
+            # Score, corrected score, masked score, softmax and its adjoint.
+            row_bytes = batch * size * self.heads * (4 * torch.finfo(torch.float32).bits // 8 + 2 * v.element_size())
+            tile = min(size, max(1, available // max(1, row_bytes)))
+        if tile < size and torch.is_grad_enabled():
+            from torch.utils.checkpoint import checkpoint
+        reads = []
+        for start in range(0, size, tile):
+            end = min(size, start + tile)
+            lo, hi = row_offsets[start], row_offsets[end]
+            rows = end - start
+            recv = (receiver[lo:hi] // size) * rows + receiver[lo:hi] % size - start
+            pair = recv * size + sender[lo:hi] % size
+            edge_role, edge_dst = role[lo:hi], dst[lo:hi]
+
+            def contract(q_all, q_tile, keys, values, recv=recv, pair=pair,
+                         edge_role=edge_role, edge_dst=edge_dst, rows=rows):
+                score = torch.einsum("bihd,bjhd->bijh", q_tile, keys).float() / math.sqrt(self.head_dim)
+                if pair.numel():
+                    score = score.reshape(-1, self.heads).index_add(
+                        0, pair, self.role_score(q_all[edge_dst], edge_role)
+                    ).reshape(batch, rows, size, self.heads)
+                score = score.masked_fill(padding[:, None, :, None], -torch.inf)
+                probability = score.softmax(dim=2).to(values.dtype)
+                read = torch.einsum("bijh,bjhd->bihd", probability, values).reshape(batch * rows, width)
+                if pair.numel():
+                    weights = probability.reshape(-1, self.heads)[pair]
+                    rv = self.role_value(edge_role).reshape(-1, self.heads, self.head_dim)
+                    correction = (weights[..., None] * rv.to(weights.dtype)).reshape(-1, width)
+                    read = read.index_add(0, recv, correction)
+                return read.reshape(batch, rows, width)
+
+            operands = (q, pq[:, start:end], pk, pv)
+            reads.append(checkpoint(contract, *operands, use_reentrant=False)
+                         if tile < size and torch.is_grad_enabled() else contract(*operands))
+        m = torch.cat(reads, dim=1).reshape(batch * size, width).index_select(0, packed_index)
+        code = 1 + self.modulate(x)
+        u = h + self.out(code[operator] * m)
+        if circuits:
+            ids = torch.tensor([r for r, _, _, _ in circuits], device=h.device)
+            payload = torch.stack([self.kernel(g, root, offset, x, q, k, code)
+                                   for _, g, root, offset in circuits]).to(h.dtype)
+            u = u.index_copy(0, ids, h[ids]+payload)
+        gate, value = self.up(self.ffnorm(u)).chunk(2, dim=-1)
+        return u + self.down(F.silu(gate) * value)
+
+    def read(self, q, k, root, candidates, role=None):
+        if not candidates.numel():
+            return q.new_empty((0,))
+        score = (q[root] * k[candidates]).sum(-1).float() / math.sqrt(self.head_dim)
+        if role is not None:
+            score = score + self.role_score(q[root].expand_as(k[candidates]), role.expand(candidates.numel()))
+        # Softmax of this marginal log mass is the global head/candidate law.
+        return score.logsumexp(-1)
+
+
+    def kernel(self, graph, root, offset, x, q, k, code):
+        """Apply a generated finite weighted operator kernel to its actual input.
+
+        The two sufficient moments are log mass and normalized weighted vector.
+        Linear maps preserve the latter; a retained binding is expanded before
+        applying any of its occurrences. All map matrices are shared weights.
+        """
+        width = x.shape[-1]
+        value_weight = self.qkv.weight[2 * width:]
+        free = torch.cuda.mem_get_info(x.device)[0] if x.is_cuda else None
+        domains = {}
+
+        def domain(index):
+            if index not in domains:
+                pending, refs = [index], {}
+                while pending:
+                    n = graph.nodes[pending.pop()]
+                    if n.kind == "cog_domain":
+                        refs.setdefault(n.children[0] + offset, None)
+                    else:
+                        pending.extend(reversed(n.children))
+                domains[index] = torch.tensor(tuple(refs), device=x.device, dtype=torch.long)
+            return domains[index]
+
+        def reduce(log_weights, means):
+            z = log_weights.logsumexp(-1)
+            m = (torch.exp(log_weights-z.unsqueeze(-1)).to(means.dtype)[..., None] * means).sum(-2)
+            return z, m
+
+        def evaluate(index, env, batch, cache):
+            if index in cache:
+                return cache[index]
+            n = graph.nodes[index]
+            kind, children = n.kind, n.children
+            if kind in ("cog_source", "cog_source_bound"):
+                v = (x[offset+children[0]].expand(batch, -1) if kind == "cog_source"
+                     else x[env[int(n.label)]])
+                result = (q.new_zeros(batch, dtype=torch.float32), v)
+            elif kind in ("cog_map", "cog_map_bound"):
+                mass, v = evaluate(children[-1], env, batch, cache)
+                c = (code[offset+children[0]] if kind == "cog_map"
+                     else code[env[int(n.label)]])
+                result = (mass, self.out(c * F.linear(v, value_weight)))
+            elif kind == "cog_merge":
+                a, b = (evaluate(c, env, batch, cache) for c in children)
+                refs = torch.tensor([offset+c for c in children], device=x.device)
+                weights = self.read(q, k, offset+index, refs)
+                result = reduce(torch.stack((a[0], b[0]), -1)+weights,
+                                torch.stack((a[1], b[1]), -2))
+            elif kind == "cog_bind":
+                refs = domain(children[0])
+                scores = self.read(q, k, offset+index, refs)
+                # Admission-sized batches, exact online merge of disjoint rows.
+                chunk = refs.numel()
+                if free is not None:
+                    per_row = max(1, batch*width*x.element_size()*len(graph.nodes))
+                    chunk = min(chunk, max(1, free//per_row))
+                result = None
+                for start in range(0, refs.numel(), chunk):
+                    selected = refs[start:start+chunk]
+                    size = selected.numel()
+                    scoped = tuple(e.repeat_interleave(size) for e in env) + (selected.repeat(batch),)
+                    mass, v = evaluate(children[1], scoped, batch*size, {})
+                    part = reduce(mass.reshape(batch, size)+scores[start:start+size],
+                                  v.reshape(batch, size, width))
+                    result = part if result is None else reduce(
+                        torch.stack((result[0], part[0]), -1),
+                        torch.stack((result[1], part[1]), -2))
+            else:
+                raise RuntimeError(f"unexecutable cognitive descriptor {kind}")
+            cache[index] = result
+            return result
+
+        return evaluate(graph.nodes[root].children[0], (), 1, {})[1][0]
+
 
 class Policy(nn.Module):
-    def __init__(self, width, recurrence, heads, buckets):
+    def __init__(self, width, recurrence, heads, ff=None):
         super().__init__()
-        self.width, self.recurrence, self.buckets = width, recurrence, buckets
-        self.embedding = nn.Embedding(buckets, width, padding_idx=0)
-        self.block = CognitiveBlock(width, heads)
-        self.final_norm = nn.RMSNorm(width)
-        self.query = nn.Linear(width, width, bias=False)
-        self.key = nn.Linear(width, width, bias=False)
+        self.width, self.recurrence = width, recurrence
+        self.ff = ff if ff is not None else 4 * width
+        # UTF-8 alphabet, not hashes or a learned declaration-name vocabulary.
+        self.alphabet = nn.Embedding(256, width)
+        self.block = CognitiveBlock(width, heads, self.ff)
         self.value = nn.Linear(width, 1)
 
-    def pack(self, graphs, candidates, completion):
-        kinds, labels, src, dst, roles, roots, choices, masked, sizes = (
-            [], [], [], [], [], [], [], [], [])
-        code = lambda value: feature(value, self.buckets)
+    def anchors(self, labels):
+        device = self.alphabet.weight.device
+        unique = tuple(dict.fromkeys(labels))
+        index = {label:i for i,label in enumerate(unique)}
+        inverse = torch.tensor([index[label] for label in labels], device=device)
+        labels = unique
+        lengths = [len(s) for s in labels]
+        data = torch.tensor([b for s in labels for b in s], device=device, dtype=torch.long)
+        ids = torch.repeat_interleave(torch.arange(len(labels), device=device),
+                                      torch.tensor(lengths, device=device), output_size=len(data))
+        # Position-dependent sign avoids a bag-of-characters-only anchor.
+        positions = torch.tensor([j for s in labels for j in range(len(s))],
+                                 device=device, dtype=torch.float32)
+        frequency = torch.arange(1, self.width + 1, device=device, dtype=torch.float32)
+        phase = torch.cos(positions[:, None] / frequency[None, :])
+        payload = self.alphabet(data) * phase.to(self.alphabet.weight.dtype)
+        result = payload.new_zeros((len(labels), self.width)).index_add(0, ids, payload)
+        return (result / torch.tensor(lengths, device=device, dtype=result.dtype).sqrt()[:, None])[inverse]
 
-        def edge(a, b, role):
+    def pack(self, graphs, candidates, completion, frames):
+        labels, src, dst, roles, operators, roots, choices, masked, sizes = (
+            [], [], [], [], [], [], [], [], [])
+        identities, arenas, circuits = [], [], []
+
+        def cell(label, identity):
+            i = len(labels)
+            labels.append(label.encode("utf8"))
+            operators.append(i)
+            identities.append(identity)
+            return i
+
+        def edge(a, b, role, reverse):
             src.extend((a, b))
             dst.extend((b, a))
-            roles.extend((code("in:"+role), code("out:"+role)))
+            roles.extend((ROLES[role], ROLES[reverse]))
 
-        for graph, aa in zip(graphs, candidates):
-            offset = len(kinds)
-            local_index, fvars, signatures = {}, {}, {}
-            edges = [(i, j, child) for i, node in enumerate(graph.nodes)
-                     for j, child in enumerate(node.children)] if completion else []
+        for graph, aa, frame in zip(graphs, candidates, frames):
+            arena = frame.index if frame is not None else CellIndex()
+            arenas.append(arena)
+            keys = arena.graph(graph)
+            offset = len(labels)
+            if not completion:
+                circuits.extend((offset+r, graph, r, offset) for r in graph.roots
+                                if graph.nodes[r].kind == "cognitive")
+            local_index, fvars, constants = {}, {}, {}
+            edges = [(i, j, c) for i, node in enumerate(graph.nodes)
+                     for j, c in enumerate(node.children)] if completion else []
             sample = random.sample(edges, random.randint(1, math.isqrt(len(edges)))) if edges else ()
             selected = set(sample)
             for i, node in enumerate(graph.nodes):
@@ -116,110 +272,143 @@ class Policy(nn.Module):
                     name, _, identity = label.partition(":")
                     local_index.setdefault(name, []).append(i)
                     fvars.setdefault(identity, []).append(i)
-                elif kind == "premise":
-                    local_index.setdefault(label, []).append(i)
-                kinds.append(code("kind:"+kind))
-                # Local names and ephemeral proof/metavariable IDs are
-                # routing metadata, not learned features.
-                if kind in ("local", "fvar", "mvar", "goal", "premise", "const"):
-                    labels.append(0)
-                elif kind in ("lam", "forall", "let"):
-                    labels.append(code("label:"+label.rsplit(":", 1)[-1]))
-                else:
-                    labels.append(code("label:"+label) if label else 0)
-                for j, child in enumerate(node.children):
-                    if (i, j, child) not in selected:
-                        edge(offset+child, offset+i, "arg:"+str(j))
+                elif kind in ("premise", "declaration", "const"):
+                    name = label.split(":", 1)[0] if kind == "const" else label
+                    constants.setdefault(name, []).append(i)
+                    if kind == "premise":
+                        local_index.setdefault(label, []).append(i)
+                # Arbitrary identifiers remain exact references, not semantic IDs.
+                literal = (label.rsplit(":", 1)[-1] if kind in ("lam", "forall", "let")
+                           else label if kind in ("bvar", "sort", "lit", "proj", "syntax", "pending_slot", "cog_source_bound", "cog_map_bound") else "")
+                cell(kind + ":" + literal, keys[i])
             for i, node in enumerate(graph.nodes):
+                previous = None
+                for j, child in enumerate(node.children):
+                    slot = cell(f"slot:{j}", arena.intern(("slot", keys[i], j)))
+                    edge(offset + i, slot, "parent", "slot")
+                    if previous is not None:
+                        edge(previous, slot, "next", "previous")
+                    previous = slot
+                    if (i, j, child) in selected:
+                        masked.append((slot, offset, len(graph.nodes), child))
+                    else:
+                        edge(offset + child, slot, "operand", "argument")
+                        if node.kind == "app" and j == 0:
+                            operators[offset + i] = offset + child
                 if node.kind == "fvar":
                     for j in fvars.get(node.label, ()):
-                        edge(offset+i, offset+j, "binding")
-            # Expose function telescopes as typed incidence relations. These are
-            # syntactic projections of the native type, never assumed proofs.
-            # Do not reconstruct a masked edge through a derived shortcut.
+                        edge(offset + i, offset + j, "binding", "bound")
+            # The actual native telescope is a readable relation, not a mask.
             if not completion:
                 for i, node in enumerate(graph.nodes):
-                    if node.kind == "local":
-                        typ = node.children[0]
-                    elif node.kind == "premise" and node.children:
-                        typ = graph.nodes[node.children[0]].children[0]
-                    else:
-                        continue
-                    domains, output = graph.telescope(typ)
-                    signatures[i] = (typ, domains, output)
-                    for j, domain in enumerate(domains):
-                        edge(offset+domain, offset+i, "domain:"+str(j))
-                    edge(offset+output, offset+i,
-                         "codomain" if domains else "provided_type")
-            root = len(kinds)
+                    if node.kind in ("local", "declaration") and node.children:
+                        domains, output = graph.telescope(node.children[0])
+                        for domain in domains:
+                            edge(offset+domain, offset+i, "domain", "parameter")
+                        edge(offset+output, offset+i, "codomain", "result")
+            root = cell("research frame", arena.intern(("frame",)))
             roots.append(root)
-            kinds.append(code("kind:research_root"))
-            labels.append(0)
             for r in graph.roots:
-                edge(offset+r, root, "root")
+                edge(offset + r, root, "root", "frame")
+                if not completion and graph.nodes[r].kind == "goal":
+                    edge(offset+graph.nodes[r].children[0], root, "codomain", "result")
             ids = []
             for action in aa:
-                j = len(kinds)
-                ids.append(j)
                 op, _, arg = action.partition(" ")
-                kinds.append(code("action:"+op))
                 operands = local_index.get(arg, ())
-                labels.append(0 if operands or op == "intro" or not arg
-                              else code("operand:"+arg))
-                edge(root, j, "candidate")
+                if arg.startswith("(sl_local ") and arg.endswith(")"):
+                    operands = (graph.nodes[graph.roots[0]].children[1+int(arg[10:-1])],)
+                elif op == "emit":
+                    kind, _, name = arg.partition(" ")
+                    if kind == "local":
+                        operands = (graph.nodes[graph.roots[0]].children[1+int(name)],)
+                    elif kind in ("source", "map", "domain"):
+                        operands = (int(name),)
+                    elif kind == "constant":
+                        operands = constants.get(name, ())
+                    op = op + ":" + kind
+                    arg = name
+                key = arena.intern(("candidate", action, tuple(keys[i] for i in operands)))
+                j = cell("action:" + op + (":" + arg if not operands and op != "intro" else ""), key)
+                ids.append(j)
+                edge(j, root, "candidate", "query")
                 for i in operands:
-                    edge(offset+i, j, "operand")
-                    if i in signatures:
-                        typ, domains, output = signatures[i]
-                        if op == "apply":
-                            for k, domain in enumerate(domains):
-                                edge(offset+domain, j, "candidate_domain:"+str(k))
-                            edge(offset+output, j, "candidate_codomain")
-                        else:
-                            edge(offset+typ, j, "candidate_type")
+                    edge(offset + i, j, "operator", "application")
+                    if not completion:
+                        node = graph.nodes[i]
+                        if node.kind == "premise" and node.children:
+                            node = graph.nodes[node.children[0]]
+                        if node.kind in ("local", "declaration") and node.children:
+                            domains, output = graph.telescope(node.children[0])
+                            for domain in domains:
+                                edge(offset+domain, j, "domain", "parameter")
+                            edge(offset+output, j, "codomain", "result")
+                if len(operands) == 1:
+                    operators[j] = offset + operands[0]
             choices.append(ids)
-            sizes.append(len(kinds)-offset)
-            for i, j, child in sample:
-                masked.append((offset+i, code("in:arg:"+str(j)),
-                               offset, len(graph.nodes), child))
-        device = self.embedding.weight.device
+            sizes.append(len(labels) - offset)
+        device = self.alphabet.weight.device
         t = lambda v: torch.tensor(v, dtype=torch.long, device=device)
-        width = max(sizes)
-        indices = t([i*width+j for i, size in enumerate(sizes) for j in range(size)])
-        padding = torch.arange(width, device=device)[None, :] >= t(sizes)[:, None]
-        return (t(kinds), t(labels), t(src), t(dst), t(roles), t(roots),
-                [t(x) for x in choices], masked, indices, padding)
+        size = max(sizes)
+        indices = [i * size + j for i, n in enumerate(sizes) for j in range(n)]
+        packed_index = t(indices)
+        # Counting partition: each sparse role incidence belongs to one receiver row.
+        buckets = [[] for _ in range(size)]
+        for edge_index, target in enumerate(dst):
+            buckets[indices[target] % size].append(edge_index)
+        row_offsets, order = [0], []
+        for bucket in buckets:
+            order.extend(bucket)
+            row_offsets.append(len(order))
+        src, dst, roles = ([a[i] for i in order] for a in (src, dst, roles))
+        padding = torch.arange(size, device=device)[None, :] >= t(sizes)[:, None]
+        anchor = self.anchors(labels)
+        h = anchor
+        old, new, old_h, cursor, base = [], [], [], 0, 0
+        for frame, n in zip(frames, sizes):
+            if frame is not None:
+                lookup = {k: i for i, k in enumerate(frame.identities)}
+                old_h.append(frame.h)
+                for j, k in enumerate(identities[cursor:cursor+n]):
+                    if k in lookup:
+                        old.append(base + lookup[k])
+                        new.append(cursor + j)
+                base += frame.h.shape[0]
+            cursor += n
+        if old:
+            h = h.index_copy(0, t(new), torch.cat(old_h).index_select(0, t(old)).to(h.dtype))
+        return (h, anchor, t(src), t(dst), t(roles), t(operators), packed_index,
+                padding, t(roots), [t(x) for x in choices], masked,
+                identities, arenas, sizes, circuits, row_offsets)
 
-    def forward(self, states, candidates, completion=False, recurrence=None):
-        kinds, labels, src, dst, roles, roots, choices, masked, indices, padding = (
-            self.pack(states, candidates, completion))
-        anchor = self.embedding(kinds)+self.embedding(labels)
-        role_anchor = self.embedding(roles)
-        degree = torch.bincount(dst,minlength=anchor.shape[0]).float().log1p().unsqueeze(-1)
-        h,z = anchor,role_anchor
+    def forward(self, states, candidates, completion=False, recurrence=None, frames=None,
+                return_frames=False):
+        if frames is None:
+            frames = [None] * len(states)
+        (h, anchor, src, dst, roles, operators, packed_index, padding, roots,
+         choices, masked, identities, arenas, sizes, circuits, row_offsets) = self.pack(states, candidates, completion, frames)
         for _ in range(self.recurrence if recurrence is None else recurrence):
-            h,z = self.block(h,z,anchor,role_anchor,src,dst,degree,indices,padding)
-        h = self.final_norm(h)
-        q, k = self.query(h[roots]), self.key(h)
-        logits = [(k[a]*q[i]).sum(-1)/math.sqrt(self.width)
-                  for i, a in enumerate(choices)]
-        value = self.value(h[roots]).squeeze(-1)
+            h = self.block(h, anchor, src, dst, roles, operators, packed_index, padding, circuits, row_offsets)
+        x, q, k, _ = self.block.project(h, anchor)
+        candidate_role = roots.new_tensor(ROLES["candidate"])
+        logits = [self.block.read(q, k, root, a, candidate_role) for root, a in zip(roots, choices)]
+        value = self.value(x[roots]).squeeze(-1)
         if completion:
             if not masked:
                 return logits, value, None, None
-            ix = torch.tensor([x[0] for x in masked], device=h.device)
-            role = torch.tensor([x[1] for x in masked], device=h.device)
-            query = self.query(h[ix]+self.embedding(role))
-            # All holes from the same graph share the candidate key matrix.
-            # Use a matrix product rather than repeated per-hole broadcasts.
-            cursor=0
-            width=max(x[3] for x in masked)
-            groups=[]
-            for (o,n), group in groupby(masked,key=lambda x:(x[2],x[3])):
-                count=sum(1 for _ in group)
-                scores=query[cursor:cursor+count] @ k[o:o+n].T / math.sqrt(self.width)
-                groups.append(F.pad(scores,(0,width-n),value=-torch.inf))
-                cursor+=count
-            target = torch.tensor([x[4] for x in masked], device=h.device)
-            return logits, value, torch.cat(groups,dim=0), target
+            width = max(n for _, _, n, _ in masked)
+            groups = []
+            for slot, start, n, _ in masked:
+                scores = self.block.read(q, k, slot, torch.arange(start, start+n, device=h.device))
+                groups.append(F.pad(scores, (0, width-n), value=-torch.inf))
+            target = roots.new_tensor([child for _, _, _, child in masked])
+            return logits, value, torch.stack(groups), target
+        if return_frames:
+            parts = h.split(sizes)
+            cursor = 0
+            result = []
+            for arena, part, n in zip(arenas, parts, sizes):
+                result.append(Frame(arena, tuple(identities[cursor:cursor+n]), part))
+                cursor += n
+            return logits, value, result
         return logits, value

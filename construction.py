@@ -122,6 +122,7 @@ class Construction:
     nodes: tuple
     locals: tuple
     names: tuple
+    references: tuple
     producers: tuple
     distance: dict
     witness: dict
@@ -191,6 +192,12 @@ def generate(seed, compositions, max_arity):
         domains = tuple(rng.randrange(n) for _ in range(rng.randint(1,max_arity)))
         rules.append((domains,goal))
     rng.shuffle(rules)
+    return materialize(rng, b, types, initial, rules, goal)
+
+
+def materialize(rng, b, types, initial, rules, goal):
+    """One finite construction-to-graph realization, also used for substitutions."""
+    n = len(types)
     distance,witness = closure(initial,rules,n)
 
     locals_,names = [],[]
@@ -207,10 +214,10 @@ def generate(seed, compositions, max_arity):
             typ = b.add("forall","anonymous:default",(types[index],typ))
         locals_.append(b.add("local",name+":"+name,(typ,)))
         producers[output].append(i)
+    references = tuple(locals_)
     rng.shuffle(locals_)
     return Construction(initial,tuple(rules),goal,types,tuple(b.nodes),tuple(locals_),
-                        tuple(names),tuple(map(tuple,producers)),distance,witness)
-
+                        tuple(names),references,tuple(map(tuple,producers)),distance,witness)
 
 class Derivation:
     """A complete greedy neural construction, with shared subgoals.
@@ -253,3 +260,105 @@ class Derivation:
                     optimal=depth==self.problem.distance[self.problem.goal],
                     selected=len(selected),
                     reference_height=self.problem.distance[self.problem.goal])
+
+
+def instantiate(problem, seed):
+    """Fresh lawful renaming and reordering of one typed construction family."""
+    rng = random.Random(seed)
+    n = len(problem.types)
+    symbols, order = list(range(n)), list(range(len(problem.rules)))
+    rng.shuffle(symbols)
+    rng.shuffle(order)
+    rule_map = {old: new for new, old in enumerate(order)}
+    rules = [(
+        tuple(symbols[x] for x in problem.rules[i][0]),
+        symbols[problem.rules[i][1]]) for i in order]
+    b = Builder()
+    types = tuple(b.add("const", f"T{rng.getrandbits(96):024x}") for _ in range(n))
+    return materialize(rng, b, types, tuple(symbols[x] for x in problem.initial),
+                       rules, symbols[problem.goal]), rule_map
+
+
+def rule_reference(problem, rule):
+    return problem.references[len(problem.initial)+rule]
+
+
+def method_view(problem, rule):
+    """The actual rule contract, not an independently learned method embedding."""
+    return Graph(problem.nodes, ()).restrict((rule_reference(problem, rule),))
+
+
+def witnessed_view(problem):
+    graph, _, _ = problem.observation(problem.goal)
+    b = Builder()
+    b.nodes = list(graph.nodes)
+    b.index = {node: i for i, node in enumerate(graph.nodes)}
+    pending, needed, records = [problem.goal], set(), []
+    initial = set(problem.initial)
+    while pending:
+        goal = pending.pop()
+        if goal in needed or goal in initial:
+            continue
+        needed.add(goal)
+        rule = problem.witness[goal]
+        records.append(b.add("witness", children=(
+            problem.types[goal], rule_reference(problem, rule))))
+        pending.extend(problem.rules[rule][0])
+    evidence = b.add("instance_evidence", children=tuple(records))
+    return b.graph((*graph.roots, evidence), graph.locals)
+
+
+@dataclass(frozen=True, slots=True)
+class InductionGroup:
+    observation: Graph
+    candidates: tuple
+    valid: tuple
+    applications: tuple
+
+
+def induction_group(problem, seed, support_count, query_count):
+    """A shared finite law candidate across independently substituted queries.
+
+    Witnesses and valid choices are exact for this finite construction algebra.
+    This curriculum is not a claim of arbitrary Lean theorem induction.
+    """
+    rng = random.Random(seed)
+    graph, _, valid = problem.task()
+    rules = problem.producers[problem.goal]
+    # Each law candidate is the actual contextual rule reference.
+    names = tuple(problem.names[len(problem.initial)+rule] for rule in rules)
+    support = [instantiate(problem, rng.getrandbits(64))
+               for _ in range(support_count)]
+    sources = [(f"support_{i}", witnessed_view(instance))
+               for i, (instance, _) in enumerate(support)]
+    observed = graph.with_premises(sources)
+    b = Builder()
+    b.nodes = list(observed.nodes)
+    b.index = {node:i for i,node in enumerate(b.nodes)}
+    by_name = {node.label.partition(":")[0]:i
+               for i,node in enumerate(b.nodes) if node.kind=="local"}
+    # Known substitution correspondences, not the held-out law label.
+    mappings = []
+    for i,(instance,mapping) in enumerate(support):
+        for rule, renamed in mapping.items():
+            name = instance.names[len(instance.initial)+renamed]
+            mappings.append(b.add("substitution", children=(
+                rule_reference(problem,rule), by_name[f"support_{i}/{name}"])))
+    witness_map = b.add("support_correspondence",children=tuple(mappings))
+    observed = b.graph((*observed.roots,witness_map),observed.locals)
+    queries = [instantiate(problem, rng.getrandbits(64)) for _ in range(query_count)]
+    apps = []
+    for index in valid:
+        application = []
+        for instance, mapping in queries:
+            g, candidates, targets = instance.task()
+            # Actual lawful substituted rule descriptor. The original support
+            # and the general law generator are not visible in this view.
+            b = Builder()
+            b.nodes = list(g.nodes)
+            b.index = {node:i for i,node in enumerate(b.nodes)}
+            method = b.add("method",children=(rule_reference(instance,mapping[rules[index]]),))
+            application.append((b.graph((*g.roots,method),g.locals),candidates,targets))
+        apps.append(tuple(application))
+    return InductionGroup(observed, tuple("law "+name for name in names),
+                          valid, tuple(apps))

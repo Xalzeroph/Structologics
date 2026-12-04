@@ -143,6 +143,17 @@ elab "sl_observe" : tactic => do
   let payload := Json.mkObj [("nodes",toJson st.nodes),("roots",toJson roots),("locals",toJson locals),("eliminable",toJson eliminable)]
   logInfo m!"SLGRAPH:{payload.compress}"
 
+-- Exact local-reference term: native context order, not user-name matching.
+elab "sl_local " n:num : term => do
+  let some i := n.raw.isNatLit? | throwError "expected local index"
+  let mut j := 0
+  for decl in (← getLCtx) do
+    if !decl.isImplementationDetail then
+      if j == i then
+        return mkFVar decl.fvarId
+      j := j + 1
+  throwError "unknown scoped local index"
+
 -- Execute an action and project the resulting active proof state in one
 -- native REPL request. The replay certificate retains the original tactic.
 elab "sl_step " action:tactic : tactic => do

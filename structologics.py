@@ -59,7 +59,7 @@ def main():
     p.add_argument("--lean-project",type=Path)
     p.add_argument("--width",type=int,default=128)
     p.add_argument("--heads",type=int,default=4)
-    p.add_argument("--buckets",type=int,default=16384)
+    p.add_argument("--ff",type=int,help="Feed-forward width; defaults to four times model width")
     p.add_argument("--recurrence",type=int,help="Shared reasoning steps; defaults to checkpoint value or 2")
     p.add_argument("--workers",type=int,default=4)
     p.add_argument("--count",type=int,default=32)
@@ -73,6 +73,7 @@ def main():
     p.add_argument("--lr",type=float,default=3e-4)
     p.add_argument("--exploration",type=float,default=.1)
     p.add_argument("--policy",choices=["neural","uniform"],default="neural")
+    p.add_argument("--strategy",choices=["frontier","sample"],default="frontier",help="Deterministic search or genuine sampled actor trajectories")
     p.add_argument("--tasks",type=Path)
     p.add_argument("--statement",help="Formal Lean proposition or type for research")
     p.add_argument("--intent",choices=["prove","refute","construct"],default="prove",
@@ -87,6 +88,8 @@ def main():
     p.add_argument("--train-batch",type=int,default=64)
     p.add_argument("--validation-count",type=int,default=128)
     p.add_argument("--max-arity",type=int,default=2)
+    p.add_argument("--support-count",type=int,default=2)
+    p.add_argument("--query-count",type=int,default=2)
     p.add_argument("--model-dir",type=Path,help="Exported SafeTensors model directory")
     p.add_argument("--repo",help="Hugging Face namespace/model repository")
     p.add_argument("--public",action="store_true",help="Explicitly publish publicly")
@@ -102,7 +105,7 @@ def main():
             print(json.dumps(publish(args.output,args.repo,args.public)),flush=True)
         return
     if args.checkpoint and args.model_dir:p.error("use --checkpoint or --model-dir, not both")
-    if args.command=="pretrain" and min(args.epochs,args.count,args.depth,args.max_arity,args.validation_count)<1:
+    if args.command=="pretrain" and min(args.epochs,args.count,args.depth,args.max_arity,args.validation_count,args.support_count,args.query_count)<1:
         p.error("pretraining requires positive counts, depth and arity")
     if args.command=="train" and (args.tasks or args.policy!="neural"):p.error("train uses autonomous tasks and neural policy")
     if args.command=="research" and bool(args.statement)==bool(args.tasks):p.error("research requires exactly one of --statement or --tasks")
@@ -110,7 +113,7 @@ def main():
     if args.intent!="prove" and not args.statement:p.error("--intent requires --statement; JSONL tasks carry their own intent")
     if args.header and args.command not in ("research","catalog"):p.error("--header belongs to research or catalog")
     if args.command=="research" and args.header and not args.statement:p.error("--header requires --statement")
-    if args.buckets<2 or args.width<1 or args.heads<1 or args.width%args.heads or (args.recurrence is not None and args.recurrence<1):p.error("invalid network dimensions")
+    if (args.ff is not None and args.ff<1) or args.width<1 or args.heads<1 or args.width%args.heads or (args.recurrence is not None and args.recurrence<1):p.error("invalid network dimensions")
     if args.workers<1 or args.count<1 or args.horizon<1 or args.train_batch<1 or args.seconds<=0 or args.premises<0:p.error("positive budgets required")
     if args.command in ("catalog","train","eval","research") or (args.command=="smoke" and args.component!="network"):
         from math_environment import Task,Library,Environment,generate
@@ -139,10 +142,19 @@ def main():
             try:
                 state=env.start(Task("∀ P : Prop, P → P"))
                 assert env.expand(state,"rfl")== (None,False)
-                for a in ("intro P","intro h","exact h"):
+                from structural_core import Program
+                term=Program().emit("emit local 1")
+                for a in ("intro P","intro h","refine "+term.render()):
                     state,won=env.expand(state,a)
                 assert won
-                print(json.dumps({"lean_verified":True,"proof":state.path}),flush=True)
+                proof=state.path
+                state=env.start(Task("True"))
+                probe=Program(kind="probe").emit("emit constant True")
+                state,won=env.expand(state,probe.submission(state.graph,len(state.path)))
+                assert state is not None and not won
+                state,won=env.expand(state,"all_goals exact True.intro")
+                assert won
+                print(json.dumps({"lean_verified":True,"proof":proof,"native_probe":True,"probe_proof":state.path}),flush=True)
             finally: env.close()
             if args.component=="lean":return
     import torch
@@ -157,7 +169,7 @@ def main():
         torch.set_float32_matmul_precision("high")
     checkpoint=torch.load(args.checkpoint,map_location="cpu",weights_only=True) if args.checkpoint else None
     exported=json.loads((args.model_dir/"config.json").read_text(encoding="utf8")) if args.model_dir else None
-    arch=checkpoint["arch"] if checkpoint else (exported["arch"] if exported else dict(width=args.width,recurrence=2,heads=args.heads,buckets=args.buckets))
+    arch=checkpoint["arch"] if checkpoint else (exported["arch"] if exported else dict(width=args.width,recurrence=2,heads=args.heads,ff=args.ff or 4*args.width))
     arch=dict(arch)
     if args.recurrence is not None:arch["recurrence"]=args.recurrence
     model=Policy(**arch).to(args.device)
@@ -177,7 +189,7 @@ def main():
         return
     if args.command=="structure-eval":
         if not (args.checkpoint or args.model_dir):p.error("structure-eval requires model weights")
-        from learning import measure,measure_choices,measure_derivations
+        from learning import measure,measure_choices,measure_derivations,measure_groups
         seed=-(1<<62)+(args.seed<<32)
         result=dict(phase="independent_synthetic_evaluation",seed=args.seed,
                     structure=measure(model,args,seed,args.depth,args.max_arity),
@@ -185,24 +197,33 @@ def main():
                                                  args.depth,args.max_arity),
                     derivation=measure_derivations(model,args,seed-(1<<40),args.depth,args.max_arity),
                     uniform_derivation=measure_derivations(None,args,seed-(1<<40),args.depth,args.max_arity),
+                    induction=measure_groups(model,args,seed-(1<<41),args.depth,args.max_arity),
                     arch=arch)
         args.output.mkdir(parents=True,exist_ok=True)
         append(args.output/"metrics.jsonl",[result])
         print(json.dumps(result),flush=True)
         return
     if args.command=="smoke":
-        logits,v=model([sample_graph()],[["assumption","intro h"]])
+        from structural_core import Program
+        graph=sample_graph()
+        program=Program.operator()
+        for action in ("emit bind","emit union","emit domain 0","emit domain 1",
+                       "emit map_bound 0","emit map_bound 0","emit source_bound 0"):
+            program=program.emit(action)
+        graph=program.observe(graph,install=True)
+        logits,v,frames=model([graph],[["assumption","intro h"]],return_frames=True)
+        logits,v,_=model([graph],[["assumption","intro h"]],frames=frames,recurrence=1,return_frames=True)
         _,_,prediction,target=model([sample_graph()],[[]],completion=True)
         loss=logits[0].sum()+v.sum()+F.cross_entropy(prediction.float(),target)
         loss.backward()
         opt.step()
         if args.device.startswith("cuda"):torch.cuda.synchronize()
-        print(json.dumps({"device":str(v.device),"parameters":sum(x.numel() for x in model.parameters()),"backward":True,"optimizer_step":True,"structure_completion":True,"loss_finite":bool(torch.isfinite(logits[0]).all().item()),"torch":torch.__version__}))
+        print(json.dumps({"device":str(v.device),"parameters":sum(x.numel() for x in model.parameters()),"backward":True,"optimizer_step":True,"structure_completion":True,"ordered_joint_operator":True,"persistent_recurrence":True,"loss_finite":bool(torch.isfinite(logits[0]).all().item()),"torch":torch.__version__}))
         return
     args.output.mkdir(parents=True,exist_ok=True)
     if (args.output/"metrics.jsonl").exists():p.error("choose a fresh run directory")
     from search import run_batch
-    from learning import structure_batch
+    from learning import structure_batch,on_policy_update,train_witnesses,EventHistory
     from catalog import Catalog
     lib=Library(args.library,Catalog(args.catalog) if args.catalog else None)
     if lib.catalog and lib.catalog.metadata["toolchain"]!=toolchain:
@@ -215,13 +236,17 @@ def main():
     structure_updates=training.get("structure_updates",0)
     policy_updates=training.get("policy_updates",0)
     formal_proofs=training.get("formal_proofs",0)
+    replay_episodes=training.get("replay_episodes",0)
+    event_path=args.output/"events.jsonl"
+    sources=training.get("event_sources",[]) if args.command=="train" else []
+    history=EventHistory([*sources,event_path]) if args.command=="train" else None
     envs=[]
     try:
         envs=[Environment(config,args.lean_timeout) for _ in range(args.workers)]
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             cursor=args.seed if args.command=="train" else args.seed+2**40
             for epoch in range(args.epochs if args.command=="train" else 1):
-                args.teacher=args.command=="train" and epoch<args.bootstrap_epochs
+                args.teacher=args.command=="train" and args.strategy=="frontier" and epoch<args.bootstrap_epochs
                 if args.statement:
                     header=args.header.read_text(encoding="utf8") if args.header else ""
                     data=[Task(args.statement,imports=header,name="human_problem",intent=args.intent)]
@@ -248,6 +273,7 @@ def main():
                 for k in range(0,len(data),args.workers):
                     model.eval()
                     active=data[k:k+args.workers]
+                    args.actor_version=structure_updates+policy_updates
                     searches=run_batch(envs[:len(active)],active,model,args,pool,lib)
                     results=[s.result() for s in searches]
                     if args.command=="research":
@@ -257,10 +283,17 @@ def main():
                                 result["certificate"]=str(export_discovery(s.task,s.proof,s.env.lemmas,args.output))
                     rows.extend(results)
                     append(args.output/"attempts.jsonl",results)
+                    historical=history.sample(len(active)) if history else []
+                    append(event_path,(row for s in searches for row in s.event_rows()))
+                    if history:
+                        history.refresh(event_path)
+                        replay_episodes+=sum(r[0]=="value" for r in historical)
                     if args.command=="train":
                         model.train()
                         # Dense self-supervision on all observed structures, even failed searches.
-                        observed=[o for s in searches for o in s.observations]
+                        if args.strategy=="sample":
+                            policy_updates+=on_policy_update(model,opt,searches,args)
+                        observed=[(d.observation,d.candidates) for s in searches for d in s.decisions]
                         random.shuffle(observed)
                         for i in range(0,len(observed),args.train_batch):
                             batch=observed[i:i+args.train_batch]
@@ -269,30 +302,7 @@ def main():
                             loss,_,_=result
                             opt.zero_grad(set_to_none=True);loss.backward();opt.step()
                             structure_updates+=1
-                        examples=[e for s in searches for e in s.examples]
-                        random.shuffle(examples)
-                        for i in range(0,len(examples),args.train_batch):
-                            batch=examples[i:i+args.train_batch]
-                            with torch.autocast(device_type="cuda",dtype=torch.bfloat16,enabled=args.device.startswith("cuda") and torch.cuda.is_bf16_supported()):
-                                logits,values=model([e.observation for e in batch],[e.candidates for e in batch])
-                                losses=[]
-                                known=[i for i,e in enumerate(batch) if e.solved is not None]
-                                if known:
-                                    target=values.new_tensor([batch[i].solved for i in known])
-                                    losses.append(F.binary_cross_entropy_with_logits(values[known].float(),target.float()))
-                                policy=[-F.log_softmax(l.float(),dim=-1)[e.target] for l,e in zip(logits,batch) if e.target is not None]
-                                if policy:losses.append(torch.stack(policy).mean())
-                                rejection=[]
-                                for l,e in zip(logits,batch):
-                                    if e.rejected:
-                                        bad=set(e.rejected)
-                                        remaining=[j for j in range(len(e.candidates)) if j not in bad]
-                                        rejection.append(l.float().logsumexp(0)-l[remaining].float().logsumexp(0))
-                                if rejection:losses.append(torch.stack(rejection).mean())
-                                loss=sum(losses)
-                            opt.zero_grad(set_to_none=True);loss.backward()
-                            torch.nn.utils.clip_grad_norm_(model.parameters(),1.);opt.step()
-                            policy_updates+=1
+                        policy_updates+=train_witnesses(model,opt,searches,args,historical)
                         for s in searches:
                             formal_proofs+=int(s.proof is not None)
                             seen.add(s.task.key)
@@ -308,7 +318,8 @@ def main():
                                       benchmark_exported=manifest["exported"],
                                       benchmark_input_coverage=len(rows)/total,
                                       benchmark_solve_rate=metric["solved"]/total)
-                metric.update(epoch=epoch,phase="bootstrap" if args.teacher else "search",teacher_steps=sum(r["teacher_steps"] for r in rows),exact_steps=sum(r["exact_steps"] for r in rows),neural_states=sum(r["neural_states"] for r in rows),library_size=len(lib.entries),abstraction_candidates=len(lib.patterns),seen=len(seen),peak_cuda_bytes=torch.cuda.max_memory_allocated(args.device) if args.device.startswith("cuda") else None)
+                metric.update(epoch=epoch,phase="bootstrap" if args.teacher else "search",thought_steps=sum(r["thought_steps"] for r in rows),construction_steps=sum(r["construction_steps"] for r in rows),operator_installs=sum(r["operator_installs"] for r in rows),probes=sum(r["probes"] for r in rows),refutation_probes=sum(r["refutation_probes"] for r in rows),teacher_steps=sum(r["teacher_steps"] for r in rows),exact_steps=sum(r["exact_steps"] for r in rows),neural_states=sum(r["neural_states"] for r in rows),library_size=len(lib.entries),abstraction_candidates=len(lib.patterns),seen=len(seen),peak_cuda_bytes=torch.cuda.max_memory_allocated(args.device) if args.device.startswith("cuda") else None)
+                metric["replay_episodes"]=replay_episodes
                 metric.update(abstraction_attempted=sum(r["family"]=="abstraction" for r in rows),
                               abstraction_proved=sum(r["family"]=="abstraction" and r["solved"] for r in rows))
                 append(args.output/"metrics.jsonl",[metric])
@@ -317,7 +328,8 @@ def main():
                     lib.save(args.output/"library.jsonl")
                     training.update(stage="formal_search" if policy_updates else training.get("stage","untrained"),
                                     structure_updates=structure_updates,policy_updates=policy_updates,
-                                    formal_proofs=formal_proofs,formal_evidence=metric)
+                                    formal_proofs=formal_proofs,formal_evidence=metric,
+                                    event_sources=[str(p) for p in history.paths],replay_episodes=replay_episodes)
                     torch.save(dict(arch=arch,model=model.state_dict(),optimizer=opt.state_dict(),
                                     seen=sorted(seen),training=training),args.output/"model.pt")
     finally:

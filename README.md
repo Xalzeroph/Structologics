@@ -4,15 +4,17 @@ Structure-native mathematical research intelligence: autonomous structural cogni
 
 [DESIGN.md](DESIGN.md) is the authoritative architecture and experimental contract. Capability, generalization and research quality precede resource minimization.
 
-## Implementation
+## Implementation: V19 contextual cognition
 
-- Native Lean expression/context projection and an object-theory judgment calculus; shared expression DAG and syntactic abstraction.
-- A randomly initialized v0.5 RSLN with jointly recurrent object and relation states, explicit incidence counts, anchored gated updates, global active-state interaction, typed telescopes and dynamic construction pointers.
-- Autonomous multi-edge structural completion and typed construction learning, using a finite generated hypergraph with exact minimum-height teacher targets and multi-answer supervision. These are not Lean proofs.
-- Whole-proof-state search, cumulative path probabilities, expert iteration, verified closed lemmas and structure-aware premise retrieval. The native catalog exporter reuses the Lean expression serializer, imports declaration types and definitional content, and indexes a shared DAG on disk.
-- A formal research interface and certificate-source export; SafeTensors packaging, loading, independent evaluation and explicit Hugging Face publication.
+One recurrent contextual operator network, one native mathematical environment, one completion-driven search frontier and one optimizer. V19 replaces the previous hash-bucket, dual local/global network and separate pointer architecture; old model weights are historical artifacts, not compatibility targets.
 
-Native Lean 4.19.0 observation, kernel-verified search, closed-expression abstraction, declaration indexing and certificate export have passed real execution. General dependent and higher-order abstraction, full Mathlib import, semantic countermodel generation, open-ended theory discovery, long-horizon research and natural-language exchange remain incomplete.
+- Exact scoped structural identities, ordered incidence cells, shared global content scores and native contextual references.
+- Persistent branch cognition, open native-term construction, learned finite operator circuits with ordered maps and joint scoped binding, optional proof/refutation probes and lazy evidence activation.
+- Shared structural completion, witnessed construction, finite multi-instance induction, current-policy sampled updates and supervised history replay from the same durable event stream.
+- Native Lean certificates for accepted mathematical constructions; exact algorithms and native methods remain available through the same search mechanism.
+- Official CLI for training, evaluation, research, catalog import and SafeTensors export.
+
+Measured V19 evidence: 1,024 finite induction groups, joint held-out loss 3.882 to 1.355; independent finite derivations 39/64 versus uniform 15/64; 19/20 independently generated Lean tasks certified without teacher or learned proof library; 6/8 automatically proposed abstractions certified after bootstrap. Sampled policy training completed but certified only 1/8 tasks. The network installed a generated operator during sampled exploration. See DESIGN.md section 12 for precise protocols, failures and remaining implementation scope. These are integration and small generated-task results, not full public benchmark performance or proof of ideal mathematical intelligence.
 
 ## Storage and runtime ownership
 
@@ -48,9 +50,9 @@ $env:HF_HOME = "$PWD/.cache/hf"
 
 ```powershell
 .\.venv\Scripts\structologics.exe smoke --component network --device cuda
-.\.venv\Scripts\structologics.exe pretrain --device cuda --count 2048 --epochs 4 --depth 12 --max-arity 3 --recurrence 6 --train-batch 48 --output runs/pretrain
+.\.venv\Scripts\structologics.exe pretrain --device cuda --width 64 --count 512 --epochs 2 --depth 4 --max-arity 3 --recurrence 4 --validation-count 64 --train-batch 8 --output runs/pretrain
 .\.venv\Scripts\structologics.exe export --checkpoint runs/pretrain/model.pt --output runs/export
-.\.venv\Scripts\structologics.exe structure-eval --model-dir runs/export --seed 29 --depth 32 --max-arity 5 --validation-count 512 --train-batch 32 --output runs/structure-eval
+.\.venv\Scripts\structologics.exe structure-eval --model-dir runs/export --seed 43 --depth 8 --max-arity 4 --validation-count 64 --train-batch 4 --output runs/structure-eval
 ```
 
 Synthetic pretraining is a curriculum in finite typed structures, not a substitute for native Lean proof learning.
@@ -77,7 +79,7 @@ $env:HF_HOME = "$PWD/.cache/hf"
 
 Publication uses standard Hugging Face credentials, defaults to a private model repository, and uploads only the three model artifacts. Never commit or share a token. Public release requires explicit --public. The current Windows account had no active HF login, so the initial publication attempt did not create a repository.
 
-## Verified v0.4.0 evidence
+## Historical v0.4.0 evidence (superseded architecture)
 
 Windows RTX 4060 Laptop, PyTorch 2.14.1+cu126. RSLN 2,491,521 parameters, width 128, four heads, six shared recursive iterations. Across the staged curriculum: 26,112 structural examples, 24,576 synthetic construction examples, 476 optimizer updates. The final stage used 8,192 examples of each objective in four epochs.
 
@@ -91,7 +93,7 @@ The preceding shallow-recurrence joint model remained near uniform construction 
 
 Local checkpoint: runs/pretrain-v04-typed/model.pt. Export: runs/export-v04-typed/. Weight SHA-256: bd7bbbab3a5d8f895ed8038255239b0591513dad1359415edf8b97e147b7d6a8. These are synthetic curriculum metrics, not formal theorem-proving success or research-mathematics performance.
 
-## Verified formal execution (2026-12-04)
+## Historical formal execution (2026-12-04)
 
 - Independent synthetic derivations (seed 43, depth 32, arity 5): 476/512 solved (92.97%), uniform 33/512 (6.45%); nontrivial 393/429 (91.61%). Full selected-rule closure is checked, not merely the next rule.
 - Lean 4.19.0 bootstrap: 12/12 kernel-verified tasks, four each in logic, arithmetic and construction. Subsequent unassisted abstraction: 4/12 certified, six unknown, two rejected; no environment errors. Library grew to 16 certified entries.
@@ -104,7 +106,7 @@ Local checkpoint: runs/pretrain-v04-typed/model.pt. Export: runs/export-v04-type
 
 Use the official structologics-benchmark CLI with pinned immutable dataset revision and split; evaluate using the matching Lean/Mathlib environment. Candidate benchmarks include MINIMO, miniF2F, ProofNetSharp, LeanDojo novel premises and ProverBench. Preserve original denominators and coverage. Public benchmarks are evaluation only in the autonomous track. No formal benchmark proof scores have been verified in the current Windows environment.
 
-## v0.5 object–relationship cognition (2026-12-04)
+## Historical v0.5 object–relationship cognition (2026-12-04)
 
 Fresh 2,492,417-parameter model, 8192 structural and 8192 construction samples, 50258 masked relations, 172 updates. CUDA smoke and real synthetic/Lean training completed. Independent seed-43 derivations 497/512 (97.07%) vs previous 476/512; nontrivial 414/429. Generated Lean evaluation 12/12, zero teacher steps/errors; abstraction 4/12, invalid action rate 82.77% (regression). Full public benchmark, open structure generation and adaptive halting remain incomplete. See DESIGN.md for the handbook source scope, mechanism equations, complexity and limitations. The available handbook snapshot was indexed in full, not semantically reviewed line by line in its entirety.
 
