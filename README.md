@@ -14,6 +14,19 @@ Structure-native mathematical research intelligence: autonomous structural cogni
 
 The native Lean paths await toolchain installation and end-to-end acceptance. Generalized certified abstraction, countermodels, open-ended theory discovery, long-horizon research and natural-language exchange remain incomplete.
 
+## Storage and runtime ownership
+
+Both official CLI entry points configure a single project-local cache root before
+importing CUDA, Lean or dataset libraries. The default is the repository's
+`.cache`; use `--cache` to select a different drive. Temporary files, elan
+toolchains, Hugging Face dataset/hub caches, PyTorch, Inductor, Triton, CUDA
+kernel cache, pip and uv caches are routed below this root for the process and
+its children. This does not change machine-wide settings or relocate other
+applications. For installation, set TEMP, TMP and PIP_CACHE_DIR as below before
+invoking pip. The native catalog schema now indexes the codomain head and
+shared structural shape fingerprint; rebuild catalogs from their native
+source, rather than maintaining legacy schemas.
+
 ## Windows installation
 
 Use Python 3.12, native CUDA PyTorch and Lean's official elan launcher. Keep all caches and temporary files on the project drive. From the repository root:

@@ -55,24 +55,20 @@ class Graph:
             roots.append(builder.add("premise",name,tuple(mapping[r] for r in graph.roots)))
         return builder.graph(roots,self.locals)
 
+    def shapes(self):
+        """Compute each structural fingerprint once in topological DAG order."""
+        shapes=[]
+        for node in self.nodes:
+            shapes.append(shape_digest(node,shapes))
+        return shapes
+
     def features(self):
         """Linear DAG shape and symbol indexing, invariant to local names."""
-        shapes=[]
         result={}
-        for node in self.nodes:
-            label=structural_label(node)
-            shape=blake2b(digest_size=8)
-            shape.update(node.kind.encode())
-            shape.update(b"\x00")
-            if node.kind not in ("const","fvar","mvar","local","goal","premise"):
-                shape.update(label.encode())
-            for child in node.children:
-                shape.update(shapes[child])
-            digest=shape.digest()
-            shapes.append(digest)
+        for node,digest in zip(self.nodes,self.shapes()):
             result.setdefault(digest.hex(),None)
             if node.kind=="const":
-                result.setdefault(blake2b(label.encode(),digest_size=8).hexdigest(),None)
+                result.setdefault(blake2b(structural_label(node).encode(),digest_size=8).hexdigest(),None)
         return tuple(result)
 
 
@@ -84,6 +80,17 @@ def structural_label(node):
     if node.kind in ("local","goal","premise"):
         return ""
     return node.label
+
+def shape_digest(node, child_shapes):
+    """Single structural fingerprint authority for live graphs and catalogs."""
+    shape=blake2b(digest_size=8)
+    shape.update(node.kind.encode())
+    shape.update(b"\x00")
+    if node.kind not in ("const","fvar","mvar","local","goal","premise"):
+        shape.update(structural_label(node).encode())
+    for child in node.children:
+        shape.update(child_shapes[child])
+    return shape.digest()
 
 class Builder:
     def __init__(self):

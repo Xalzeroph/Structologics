@@ -3,12 +3,13 @@
 The catalog is a retrieval index, not a theorem checker or second environment.
 Declaration names are routing keys; the neural model receives their structures.
 """
+from contextlib import closing
 from dataclasses import dataclass
 import json
 from pathlib import Path
 import sqlite3
 
-from structural_core import Builder
+from structural_core import Builder, Node, shape_digest, structural_label
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,13 +21,13 @@ class Premise:
 def create_catalog(native, database, header, toolchain):
     # Native export is append-only and children precede parents globally.
     # Construct the index in one pass, without copying all declaration graphs.
-    heads = []
+    heads, shapes, codomains = [], [], []
     count = 0
-    with sqlite3.connect(database) as db:
+    with closing(sqlite3.connect(database)) as db, db:
         db.executescript("""
             CREATE TABLE nodes(id INTEGER PRIMARY KEY, kind TEXT, label TEXT, children TEXT);
             CREATE TABLE declarations(name TEXT PRIMARY KEY, type_id INTEGER,
-                                      value_id INTEGER, head TEXT);
+                                      value_id INTEGER, head TEXT, shape BLOB);
             CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
         """)
         with Path(native).open(encoding="utf8") as stream:
@@ -34,8 +35,11 @@ def create_catalog(native, database, header, toolchain):
                 row = json.loads(line)
                 records = []
                 for i, (kind, label, children) in enumerate(row["nodes"], row["start"]):
+                    node = Node(kind,label,tuple(children))
+                    shapes.append(shape_digest(node,shapes))
+                    codomains.append(codomains[children[1]] if kind == "forall" else i)
                     if kind == "const":
-                        head = label.split(":", 1)[0]
+                        head = structural_label(node)
                     elif kind == "app":
                         head = heads[children[0]]
                     elif kind == "forall":
@@ -45,9 +49,11 @@ def create_catalog(native, database, header, toolchain):
                     heads.append(head)
                     records.append((i, kind, label, json.dumps(children, separators=(",", ":"))))
                 db.executemany("INSERT INTO nodes VALUES (?,?,?,?)", records)
-                db.execute("INSERT INTO declarations VALUES (?,?,?,?)",
-                           (row["name"], row["type"], row["value"], heads[row["type"]]))
+                target=codomains[row["type"]]
+                db.execute("INSERT INTO declarations VALUES (?,?,?,?,?)",
+                           (row["name"], row["type"], row["value"], heads[target], shapes[target]))
                 count += 1
+        db.execute("CREATE INDEX declaration_shape ON declarations(head,shape,type_id)")
         db.execute("CREATE INDEX declaration_head ON declarations(head,type_id)")
         db.executemany("INSERT INTO metadata VALUES (?,?)",
                        (("header", header), ("toolchain", toolchain),
@@ -94,13 +100,18 @@ class Catalog:
             return ()
         target = graph.nodes[graph.roots[0]].children[0]
         _, target = graph.telescope(target)
+        fingerprint=graph.shapes()[target]
         while graph.nodes[target].kind == "app":
             target = graph.nodes[target].children[0]
         node = graph.nodes[target]
         head = node.label.split(":", 1)[0] if node.kind == "const" else node.kind
         names = self.db.execute(
-            "SELECT name FROM declarations WHERE head=? ORDER BY type_id LIMIT ?",
-            (head, limit)).fetchall()
+            "SELECT name FROM declarations WHERE head=? AND shape=? ORDER BY type_id LIMIT ?",
+            (head, fingerprint, limit)).fetchall()
+        if len(names)<limit:
+            names.extend(self.db.execute(
+                "SELECT name FROM declarations WHERE head=? AND shape!=? ORDER BY type_id LIMIT ?",
+                (head, fingerprint, limit-len(names))).fetchall())
         return tuple(Premise(name, self.graph(name)) for name, in names)
 
 

@@ -111,3 +111,20 @@ Current acceptance evidence:
 - Lean v4.19.0 installation remained in progress on Windows. Native Expr exporter compilation, catalog execution, actual certificate replay, research output, formal end-to-end training and full Mathlib execution are not yet verified. HF publication failed before repository creation because no authentication token was available.
 
 Required next acceptance gates are real Lean-native observation and certificate replay; kernel-verified curriculum training and held-out execution; proof-producing generalized abstraction; cross-logic and countermodel construction; native Mathlib import; external research translation and certified output; and long-horizon knowledge/method transfer. These gates assess the one chosen architecture, not alternatives from which to choose the design.
+
+## Runtime storage and catalog refinement (2026-12-04)
+
+All official commands configure one project-owned cache location before loading
+external numerical or formal libraries. This includes the separate benchmark
+import CLI. No system-wide cache settings are mutated. Heavy data and build
+artifacts are located on the project drive.
+
+For each native expression node, compute the same structural fingerprint used
+by live Graph retrieval once in topological order. A declaration indexes the
+head and fingerprint of its final codomain. Exact structural shape matches
+within the same head are queried first, followed by other declarations sharing
+that head. Fingerprints are retrieval hints, not identity or mathematical
+equivalence. The SQLite native index avoids a global pairwise comparison and
+the declaration graph is materialized only on demand. The connection is
+explicitly closed after the import transaction; Windows database handles must
+not leak beyond their owner.

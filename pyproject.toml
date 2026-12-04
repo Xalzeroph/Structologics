@@ -10,4 +10,4 @@ dependencies = ["torch>=2.5", "lean-interact>=0.11.5,<0.12", "datasets>=3", "hug
 structologics = "structologics:main"
 structologics-benchmark = "benchmarks:main"
 [tool.setuptools]
-py-modules = ["structologics", "research_model", "math_environment", "benchmarks", "search", "structural_core", "formal_core", "learning", "model_artifact", "catalog"]
+py-modules = ["structologics", "research_model", "math_environment", "benchmarks", "search", "structural_core", "formal_core", "learning", "model_artifact", "catalog", "runtime_paths"]

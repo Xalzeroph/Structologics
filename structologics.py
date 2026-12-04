@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+from runtime_paths import configure_cache, default_cache
 import random
 import time
 
@@ -37,7 +38,7 @@ def main():
     p.add_argument("--device",default="cuda")
     p.add_argument("--component",choices=["all","lean","network"],default="all",help="Select smoke-test component")
     p.add_argument("--lean-version",default="v4.19.0")
-    p.add_argument("--cache",type=Path,default=Path(__file__).resolve().parent/".cache")
+    p.add_argument("--cache",type=Path,default=default_cache())
     p.add_argument("--lean-timeout",type=float,default=30,help="Timeout for a single Lean request")
     p.add_argument("--lean-project",type=Path)
     p.add_argument("--width",type=int,default=128)
@@ -72,10 +73,7 @@ def main():
     p.add_argument("--repo",help="Hugging Face namespace/model repository")
     p.add_argument("--public",action="store_true",help="Explicitly publish publicly")
     args=p.parse_args()
-    args.cache=args.cache.resolve()
-    (args.cache/"tmp").mkdir(parents=True,exist_ok=True)
-    os.environ["TEMP"]=os.environ["TMP"]=str(args.cache/"tmp")
-    os.environ.setdefault("HF_HOME",str(args.cache/"hf"))
+    args.cache=configure_cache(args.cache)
     if args.command in ("export","publish"):
         if not args.checkpoint:p.error("export and publish require --checkpoint")
         if args.command=="publish" and not args.repo:p.error("publish requires --repo")
@@ -99,12 +97,6 @@ def main():
         from math_environment import Task,Library,Environment,generate
         from lean_interact import LeanREPLConfig,LocalProject
         import shutil
-        args.cache=args.cache.resolve()
-        args.cache.mkdir(parents=True,exist_ok=True)
-        (args.cache/"tmp").mkdir(exist_ok=True)
-        os.environ.setdefault("ELAN_HOME",str(args.cache/"elan"))
-        os.environ["TEMP"]=os.environ["TMP"]=str(args.cache/"tmp")
-        os.environ.setdefault("HF_HOME",str(args.cache/"hf"))
         toolchain=(args.lean_project/"lean-toolchain").read_text(encoding="utf8").strip() if args.lean_project else "leanprover/lean4:"+args.lean_version
         os.environ["ELAN_TOOLCHAIN"]=toolchain
         elan=Path.home()/".elan"/"bin"

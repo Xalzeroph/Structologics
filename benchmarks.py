@@ -3,10 +3,12 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from runtime_paths import configure_cache, default_cache
 import re
 
 def main():
     parser=argparse.ArgumentParser(prog="structologics-benchmark")
+    parser.add_argument("--cache",type=Path,default=default_cache())
     parser.add_argument("--dataset",default="brando/minif2f-lean4")
     parser.add_argument("--revision",required=True,help="Immutable upstream commit for reproducibility")
     parser.add_argument("--split",required=True)
@@ -15,6 +17,7 @@ def main():
     parser.add_argument("--id-field",default="id")
     parser.add_argument("--output",type=Path,required=True)
     args=parser.parse_args()
+    configure_cache(args.cache)
     from datasets import load_dataset
     data=load_dataset(args.dataset,revision=args.revision,split=args.split)
     args.output.parent.mkdir(parents=True,exist_ok=True)
