@@ -1,65 +1,71 @@
 # Structologics
 
-Research prototype for autonomous mathematical structure learning. The long-term objective is discovery of reusable abstractions and theory interpretations through formal feedback, not next-token prediction.
+Autonomous mathematical structure learning with formal feedback and GPU-native recursive computation. See [DESIGN.md](DESIGN.md) for the formal objective, environment semantics, architecture, search, training and evaluation contract.
 
-## Current implementation (v0.1)
+## Research status
 
-- LeanInteract / Lean 4: persistent interactive proof states, primitive tactics, clean-context replay of successful proofs. Admitted goals are only search scaffolding.
-- PyTorch: shared-depth attention over goal, hypothesis and action nodes; dynamic candidate scoring, actor and critic. The current encoder uses printed proof states, not a lossless expression graph.
-- Procedural constructive propositional tasks, randomly initialized model, parallel CPU Lean workers and batched GPU inference.
-- Actor-critic updates from verified terminal reward, entropy exploration, uniform-policy baseline, checkpoint, JSONL metrics and proof traces.
+The implementation is a research prototype: Lean whole-proof-state search, a recursive candidate-conditioned neural policy, rule-generated constructive logic and arithmetic tasks, expert iteration, incremental verified lemma environments, SQLite FTS5 premise retrieval, concurrent Lean workers, and independent evaluation. A proof is accepted only after a clean Lean replay and an axiom audit for admissions. Generated witnesses are permitted only in the bootstrap training phase. The model is randomly initialized.
 
-This is a first executable vertical slice, not a claim of general mathematical discovery. Current generation uses seeded tautology schemas. No autonomous theory induction, library learning, AND-OR expert iteration, cross-theory interpretation, certified counterexample generation, or fully asynchronous scheduler is implemented yet.
+The model currently observes **ordered printed proof-state declarations and goals**, not lossless typed Lean Expr graphs. Reusable closed lemmas are implemented; autonomous synthesis of generalized definitions and theory interpretations, certified countermodels, open-ended theory induction and independent-subgoal AND decomposition remain research milestones. Public benchmarks are evaluation-only; full benchmark execution requires the matching Mathlib project and a richer tactic/premise space. No general mathematical intelligence or benchmark superiority is claimed.
 
-## Windows / Linux
+## Installation (Windows)
 
-Use Python 3.12 and a CUDA PyTorch wheel appropriate to the installed driver. Install Lean through elan (LeanInteract provides install-lean). Use a virtual environment; no Docker required.
+Use a Python 3.12 virtual environment and install Lean's elan launcher from upstream. Keep downloads off the system disk when space is limited. Install the appropriate official CUDA PyTorch wheel for the driver, then install the project. Example from PowerShell, with the current directory at the repository root:
 
-    python -m venv .venv
-    python -m pip install -e .
-    structologics smoke --device cuda
-    structologics train --device cuda --workers 4 --output runs/train
-    structologics eval --device cuda --checkpoint runs/train/model.pt --depth 2 --output runs/neural
-    structologics eval --device cuda --policy uniform --depth 2 --output runs/uniform
+```powershell
+py -3.12 -m venv .venv
+New-Item -ItemType Directory -Force .cache/tmp | Out-Null
+$env:TEMP = (Resolve-Path .cache/tmp).Path
+$env:TMP = $env:TEMP
+$env:PIP_CACHE_DIR = "$PWD/.cache/pip"
+$env:ELAN_HOME = "$PWD/.cache/elan"
+.\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu126
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\structologics.exe --help
+```
 
-Activate the virtual environment before installing or running the CLI. First Lean use may build the REPL. Select the same width, heads and recurrence when loading a checkpoint. All run outputs are ignored by Git. Use --help for options.
+The CLI selects its project-local cache and Lean toolchain, and LeanInteract manages the REPL. CUDA is explicit; use --device cpu only for CPU diagnostics. On Linux use the corresponding virtual-environment executable and install the supported CUDA wheel. Do not use Docker.
 
-## Research specification
+## Official CLI
 
-Let X be finite descriptions, delta a partial computable transition, Check_T a decidable proof certificate relation for an effective theory T. The reachable research state space is the finite-transition closure of the initial state. Proof acceptance is relative to T. Reusable abstractions must preserve semantics. Optimize independently measured solution probability at matched computation, rather than raw theorem count.
+```powershell
+.\.venv\Scripts\structologics.exe smoke --component network --device cuda
+.\.venv\Scripts\structologics.exe smoke --component lean
+.\.venv\Scripts\structologics.exe smoke --device cuda
+.\.venv\Scripts\structologics.exe train --device cuda --family mixed --output runs/train
+.\.venv\Scripts\structologics.exe eval --checkpoint runs/train/model.pt --library runs/train/library.jsonl --family mixed --depth 3 --output runs/eval-library
+.\.venv\Scripts\structologics.exe eval --checkpoint runs/train/model.pt --library runs/train/library.jsonl --no-library --family mixed --depth 3 --output runs/eval-no-library
+.\.venv\Scripts\structologics.exe eval --policy uniform --library runs/train/library.jsonl --no-library --family mixed --depth 3 --output runs/eval-uniform
+```
 
-The long-term design is a typed expression / theory graph compiled to dense or block-sparse tensor batches, a shared recursive policy, dynamically generated actions, search-based policy improvement, and persistent reusable verified constructions. Model parameters and proof-library growth are separate. Use established libraries for theorem proving, tensor operations, data loading and search where possible.
+The uniform baseline uses a deterministic equal-priority best-first ordering, not random action sampling. Match seed, count, depth, family, horizon, seconds and worker count between comparisons. Use a fresh run directory. Checkpoints restore network architecture and, for resumed training, optimizer and seen-task IDs; pass the matching library explicitly. Bootstrap epochs are configurable and reported separately from unassisted search.
 
-## Evaluation protocol
+## Data and metrics
 
-Use separate train/eval seed namespaces, structural deduplication, held-out formula depths and held-out theory families. Seed disjointness alone does not guarantee statement disjointness. Run matched budgets, fixed benchmark revisions and multiple seeds. Record solver version, GPU, elapsed time, proof checks, generated experience, and all unsuccessful tasks. Never conflate timeout with falsehood.
+Procedural tasks use no human proof corpus. Generated constructive witnesses are checked by Lean before use. External data ingestion uses Hugging Face Datasets with a pinned immutable revision and explicit split, and records unsupported declarations and manifest digest. See the [design](DESIGN.md) for selection and evaluation protocol. The importer expects admitted Lean declarations and explicit field names; unsupported formats are reported, not silently transformed.
 
-Implemented metrics: per-attempt kernel-replayed proof success rate, action throughput, invalid action rate, elapsed rollout time and proof traces. Planned: solve@wall-clock / solve@FLOP curves, pass@k with independent attempts, proof size, peak VRAM, GPU utilization, sample efficiency, confidence intervals and cross-theory abstraction gain.
+```powershell
+.\.venv\Scripts\structologics-benchmark.exe --help
+.\.venv\Scripts\structologics-benchmark.exe --dataset brando/minif2f-lean4 --revision COMMIT_SHA --split test --output runs/minif2f.jsonl
+.\.venv\Scripts\structologics.exe eval --tasks runs/minif2f.jsonl --lean-project PATH_TO_BUILT_PROJECT --checkpoint runs/train/model.pt --output runs/minif2f
+```
 
-External tasks are accepted via --tasks JSONL, each row having name, statement (Lean proposition without theorem declaration), imports (optional trusted Lean imports). Do not supply untrusted commands. The benchmark importer exports supported admitted declarations and a manifest with excluded IDs. The evaluation CLI accepts --lean-project pointing at an already built compatible Lake project. Actual end-to-end public benchmark runs remain pending. Public benchmarks are evaluation-only in the no-human-data track.
+Candidate benchmarks:
 
-| Benchmark | Purpose | Source |
-|---|---|---|
-| MINIMO | Axioms-only discovery baseline | https://github.com/gpoesia/minimo |
-| miniF2F Lean4 | Formal competition mathematics | https://github.com/harmonic-ai/datasets/tree/main/minif2f |
-| ProofNetSharp | Undergraduate formal mathematics | https://huggingface.co/datasets/PAug/ProofNetSharp |
-| LeanDojo novel premises | Premise generalization | https://leandojo.org/leandojo.html |
-| DeepSeek-ProverBench | Harder proof tasks | https://huggingface.co/datasets/deepseek-ai/DeepSeek-ProverBench |
+| Benchmark | Purpose |
+|---|---|
+| [MINIMO](https://github.com/gpoesia/minimo) | Axioms-only learning comparison |
+| [miniF2F Lean4](https://huggingface.co/datasets/brando/minif2f-lean4) | Competition mathematics |
+| [ProofNetSharp](https://huggingface.co/datasets/PAug/ProofNetSharp) | Undergraduate formal mathematics |
+| [LeanDojo](https://leandojo.org/) | Novel-premise generalization |
+| [ProverBench](https://huggingface.co/datasets/deepseek-ai/DeepSeek-ProverBench) | Challenging mathematical proofs |
 
-Do not claim public benchmark results until actual evaluation completes. Run the supplied upstream versions with their compatible Lean and Mathlib environments.
+Each run records config, individual attempts, actual Lean proof trace, success rate including failures, Wilson interval, coverage, invalid action rate, proof length, wall time, throughput, teacher-assisted expansions, library reuse and peak CUDA memory. The Wilson interval treats tasks as independent Bernoulli observations; generated structurally related tasks are not guaranteed independent. Do not present this as a formal cross-family significance test. Keep external dataset coverage and original benchmark denominator explicit.
 
-## Libraries and prior work
+## Dependencies
 
-- LeanInteract: https://github.com/augustepoiroux/LeanInteract
-- PyTorch: https://pytorch.org/
-- MINIMO: https://arxiv.org/abs/2407.00695
-- LeanDojo: https://leandojo.org/
-- DreamCoder: https://arxiv.org/abs/2006.08381
+LeanInteract, Lean 4, PyTorch, SQLite FTS5 (standard library), Hugging Face Datasets. No custom theorem kernel, CUDA kernels or bespoke dataset framework.
 
+## Verified local observations
 
-## Public benchmark ingestion
-
-Use the pinned revision of the chosen dataset and a compatible, built Lake project. The importer records unsupported declarations rather than silently calling them solved. Report excluded problems and total coverage.
-
-    structologics-benchmark --dataset brando/minif2f-lean4 --revision COMMIT_SHA --split test --output runs/minif2f.jsonl
-    structologics eval --tasks runs/minif2f.jsonl --lean-project PATH_TO_BUILT_PROJECT --checkpoint runs/train/model.pt --output runs/minif2f
+Windows RTX 4060 Laptop, PyTorch 2.14.1+cu126: network smoke completed forward, backward and AdamW step on CUDA (313,729 parameters for width 128, four heads, two shared iterations). This is a component smoke test, not mathematical training. Lean toolchain download and end-to-end proof experiments are separate acceptance gates.

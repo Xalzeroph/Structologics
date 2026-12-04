@@ -54,3 +54,38 @@ E. Extend to lossless Lean Expr graphs, theory mappings, certified countermodels
 F. Profile GPU, implement asynchronous overlap and sparse kernels only where measured benefit exists; scale multiple GPUs after single-GPU correctness.
 
 A–D define the first empirical research system. E–F are broader research milestones. Neither code existence nor compilation constitutes passing a stage. No theoretical promise of general mathematical intelligence or optimal discovery is made.
+
+## 9. Executable v0.2 specification
+
+### 9.1 Generation and curriculum
+
+For atomic propositions A={p1,...,pn}, define formula syntax F ::= A | (F→F) | (F∧F) | (F∨F). A generator simultaneously constructs a judgement Γ⊢F and a tactic witness. Its recursive rules are the variable rule (choose A∈Γ), implication introduction (extend Γ by a fresh hypothesis, derive B, return A→B), conjunction introduction (derive A and B in the same Γ, return A∧B), and left/right disjunction introduction (derive one operand and sample the other formula). Empty context first introduces a hypothesis. Binding names and tactic order are generated together. The generator is not a complete enumeration of intuitionistic logic: elimination-based and inductive proofs require additional discovery. Arithmetic starts from parametrized equality goals, with native Lean tactics; it is not yet unconstrained theory induction.
+
+Bootstrap uses only a generated witness that the same Lean environment can replay and certify. In subsequent epochs the witness is not used for action selection. Evaluation never enables witness selection. Exact task hashes deduplicate within and across training epochs and exclude known training tasks from generated evaluation. Semantic equivalence and alpha-equivalence are not yet decided. Evaluation should reserve novel grammar productions and theories, not just higher depths.
+
+### 9.2 Search
+
+Let a node n=(h,G,p), where h is the immutable session-local Lean handle, G the remaining goal list, p the action path. For a candidate action a, priority is log πθ(a|G) + log σ(Vθ(G)) - log(1+|p|). A configurable uniform mixture prevents zero-probability pruning of enumerated actions. A heap preserves untried alternatives. The algorithm is bounded best-first search, not optimal A* and not MCTS. All child states retain the entire goal list; no subgoal independence assumption. Each edge is attempted at most once per node. For a generated bootstrap witness, its next edge is prioritized only when the path matches the witness prefix.
+
+The deterministic equal-priority baseline uses the same candidate generator and Lean kernel. Search cost is at most the configured number of attempted edges; in-flight Lean requests may finish after the nominal attempt deadline, so wall time is measured, not asserted. Per-request timeout is delegated to LeanInteract. A REPL error is an infrastructure error; an ordinary failed tactic is an invalid action, not a refuted proposition. A failed search is UNKNOWN.
+
+Proof replay begins in the same clean header and verified library environment, with a distinct theorem declaration. The audit checks that the replayed theorem does not transitively depend on sorryAx. This is relative to the imported theory and trusted headers; it does not assert consistency of arbitrary supplied environments.
+
+### 9.3 Learning
+
+For each verified solution path, store (observation,candidates,chosen_index,1) on its successful edges. For a completed unsolved attempt store the root observation with target value zero, but no policy target. Train the network using binary cross entropy on bounded-search success and negative log-softmax on expert action selections. No gradient is retained through Lean or through the search. The bootstrap phase produces self-generated demonstrations; later search produces expert targets. This is a sparse-reward search-based learning implementation, not end-to-end differentiation, policy-gradient or a proof of optimal reinforcement learning.
+
+The model uses byte embeddings with ordered sinusoidal positions, a local convolutional token mixer, masked pooling into declaration/goal/action nodes, a shared Transformer encoder block, and candidate-conditioned pointer scores. GPU computation uses batched native PyTorch tensor operators. No fixed global theorem vocabulary. The current representation has limited expressivity: pooling can collide and pretty printing omits parts of the semantic state. A future typed-expression graph must retain binder scope, ordered argument edges, local declaration dependencies and metavariable identity; it may not rely on display-string equality. Native Lean metaprogramming or upstream structured proof-state export is preferable to parsing surface syntax.
+
+### 9.4 Library growth
+
+Successful generated closed-context theorems are stored in JSONL as statement plus verified tactic program; names are deterministic hashes. For each trusted import header and Lean session, add only newly discovered lemmas to an immutable incremental base environment. Native SQLite FTS5/BM25 ranks eligible library entries for the current observation. Retrieve a configurable number of candidates, retaining all verified dependencies in the environment. The same neural pointer scores these dynamically available names. Library size is not a measure of novel mathematical understanding. Causal reuse is assessed by comparing the same held-out task set with the same checkpoint and library enabled versus disabled, and recording actual proof references. Replaying known closed lemmas does not establish generalized abstraction or theory induction.
+
+### 9.5 Complexity and systems
+
+For N padded observation nodes, byte length L, width d and r recurrent iterations, convolution costs O(N L d²) for constant kernel size and dense attention costs O(r(N²d+Nd²)). A single frontier insertion of m candidates costs O(m log F) for frontier size F. Sparse attention and vectorized candidate generation should be added only after profiling; asymptotic reductions alone do not guarantee GPU speed. Native SQLite performs premise retrieval instead of scoring the full accumulated library with attention. Each Lean worker owns its session; ready futures are gathered using FIRST_COMPLETED and the ready states form GPU batches. The training update is performed between completed groups. Fully overlapped inference/learner scheduling and long-running REPL snapshot reclamation still need implementation and profiling.
+
+### 9.6 Remaining research acceptance
+
+A proof-state interface exposing Lean Expr DAGs and local contexts, learned anti-unification/generalization of candidate definitions, proof-producing translations between theory signatures, and certified counterexample generation must each have an explicit semantics and an independent benchmark. They cannot be asserted complete from the closed-lemma learner. For public evaluation, pin actual dataset revisions and compatible Lean/Mathlib, measure coverage, and distinguish built-in tactic competence from learned discovery. For hardware, profile actual CUDA kernel time, utilization, CPU time and transfers at several concurrency levels. No claim of theoretical optimality is justified before these experiments.
+
