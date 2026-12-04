@@ -34,6 +34,10 @@ Difficulty coordinates grow from unassisted native results. The system generates
 
 V20 evidence includes 15 automatically offered proof-derived questions, six of eight attempted proof-derived exercises independently certified without witness guidance, and a successful native-catalog-derived exercise. This is a functioning automatic curriculum, not proof of progress to arbitrary unsolved mathematics.
 
+### Scale the network with an existing course
+
+Use `train --auto-curriculum --curriculum-from PATH --width 4096 --heads 32 --ff 16384` to initialize an approximately 303M-parameter model from an existing course. Native knowledge and history remain available; weights and optimizer are newly initialized. When relocating a course, supply the actual local library, catalog and event files with `--library`, `--catalog` and repeated `--history` arguments. The target-size CPU network smoke has passed; full CUDA autonomous training at this scale remains to be measured.
+
 ## Storage and runtime ownership
 
 Both official CLI entry points configure a single project-local cache root before

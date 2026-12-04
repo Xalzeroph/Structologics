@@ -239,6 +239,7 @@ class Search:
     def event_rows(self):
         ids = {}
         context = dict(task=self.task.key, actor_version=self.args.actor_version,
+                       model_generation=self.args.model_generation,
                        library_size=len(getattr(self.env,"lemmas",{})), strategy=self.args.strategy)
         for d in self.decisions:
             g = d.observation

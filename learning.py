@@ -98,20 +98,18 @@ def synthetic_update(model, opt, args, specifications):
         groups.append(induction_group(problem,seed,args.support_count,args.query_count))
     tasks=[problem.task() for problem in problems]
     model.train()
-    with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
-                        enabled=args.device.startswith("cuda") and torch.cuda.is_bf16_supported()):
-        result=structure_batch(model,graphs)
-        decision_loss, decision_correct, decision_count, _=choice_batch(model,tasks)
-        group_loss, group_correct, group_count=group_batch(model,groups)
-        terms=[decision_loss*decision_count,group_loss*group_count]
-        count=0
-        if result is not None:
-            loss,matches,count=result
-            terms.append(loss*count)
-        else:
-            loss=decision_loss.new_zeros(())
-            matches=decision_correct.new_zeros(())
-        objective=torch.stack(terms).sum()/(count+decision_count+group_count)
+    result=structure_batch(model,graphs)
+    decision_loss, decision_correct, decision_count, _=choice_batch(model,tasks)
+    group_loss, group_correct, group_count=group_batch(model,groups)
+    terms=[decision_loss*decision_count,group_loss*group_count]
+    count=0
+    if result is not None:
+        loss,matches,count=result
+        terms.append(loss*count)
+    else:
+        loss=decision_loss.new_zeros(())
+        matches=decision_correct.new_zeros(())
+    objective=torch.stack(terms).sum()/(count+decision_count+group_count)
     opt.zero_grad(set_to_none=True)
     objective.backward()
     torch.nn.utils.clip_grad_norm_(model.parameters(),1.)

@@ -48,10 +48,15 @@ class CognitiveBlock(nn.Module):
         nn.init.zeros_(self.role_bias.weight)
         nn.init.xavier_uniform_(self.modulate.weight)
 
-    def project(self, h, anchor):
-        x = self.norm(h + self.anchor(anchor))
-        q, k, v = self.qkv(x).reshape(
-            -1, 3, self.heads, self.head_dim).unbind(1)
+    def project(self, h, projected_anchor, include_value=True):
+        x = self.norm(h + projected_anchor)
+        if include_value:
+            q, k, v = self.qkv(x).reshape(
+                -1, 3, self.heads, self.head_dim).unbind(1)
+        else:
+            q, k = F.linear(x, self.qkv.weight[:2*x.shape[-1]]).reshape(
+                -1, 2, self.heads, self.head_dim).unbind(1)
+            v = None
         return x, q, k, v
 
     def role_score(self, q, role):
@@ -86,26 +91,40 @@ class CognitiveBlock(nn.Module):
             rows = end - start
             recv = (receiver[lo:hi] // size) * rows + receiver[lo:hi] % size - start
             pair = recv * size + sender[lo:hi] % size
-            edge_role, edge_dst = role[lo:hi], dst[lo:hi]
+            edge_role = role[lo:hi]
 
-            def contract(q_all, q_tile, keys, values, recv=recv, pair=pair,
-                         edge_role=edge_role, edge_dst=edge_dst, rows=rows):
+            def contract(q_tile, keys, values, recv=recv, pair=pair,
+                         edge_role=edge_role, rows=rows):
                 score = torch.einsum("bihd,bjhd->bijh", q_tile, keys).float() / math.sqrt(self.head_dim)
                 if pair.numel():
+                    # The key offset depends on the receiver and incidence
+                    # role, never on the sender's feature vector. Evaluate
+                    # once per receiver/role, not once per edge.
+                    role_keys = self.role_key.weight.reshape(ROLE_COUNT, self.heads, self.head_dim)
+                    role_scores = torch.einsum("bihd,rhd->bihr", q_tile, role_keys).float()
+                    role_scores = role_scores.reshape(-1, self.heads, ROLE_COUNT)
+                    delta = role_scores[recv, :, edge_role] / math.sqrt(self.head_dim)
+                    delta = delta + self.role_bias(edge_role).float()
                     score = score.reshape(-1, self.heads).index_add(
-                        0, pair, self.role_score(q_all[edge_dst], edge_role)
+                        0, pair, delta
                     ).reshape(batch, rows, size, self.heads)
                 score = score.masked_fill(padding[:, None, :, None], -torch.inf)
                 probability = score.softmax(dim=2).to(values.dtype)
                 read = torch.einsum("bijh,bjhd->bihd", probability, values).reshape(batch * rows, width)
                 if pair.numel():
                     weights = probability.reshape(-1, self.heads)[pair]
-                    rv = self.role_value(edge_role).reshape(-1, self.heads, self.head_dim)
-                    correction = (weights[..., None] * rv.to(weights.dtype)).reshape(-1, width)
-                    read = read.index_add(0, recv, correction)
+                    # Exact regrouping: sum incidence probability by role
+                    # before applying its shared d-dimensional value.
+                    mass = weights.new_zeros((batch * rows * ROLE_COUNT, self.heads),
+                                              dtype=torch.float32)
+                    mass = mass.index_add(0, recv * ROLE_COUNT + edge_role, weights.float())
+                    mass = mass.reshape(batch, rows, ROLE_COUNT, self.heads)
+                    rv = self.role_value.weight.reshape(ROLE_COUNT, self.heads, self.head_dim)
+                    correction = torch.einsum("birh,rhd->bihd", mass.to(rv.dtype), rv)
+                    read = read + correction.reshape(batch * rows, width).to(read.dtype)
                 return read.reshape(batch, rows, width)
 
-            operands = (q, pq[:, start:end], pk, pv)
+            operands = (pq[:, start:end], pk, pv)
             reads.append(checkpoint(contract, *operands, use_reentrant=False)
                          if tile < size and torch.is_grad_enabled() else contract(*operands))
         m = torch.cat(reads, dim=1).reshape(batch * size, width).index_select(0, packed_index)
@@ -381,6 +400,14 @@ class Policy(nn.Module):
 
     def forward(self, states, candidates, completion=False, recurrence=None, frames=None,
                 return_frames=False):
+        # All actor, replay and synthetic calls use the same precision law.
+        device = self.alphabet.weight.device
+        mixed = device.type == "cuda" and torch.cuda.is_bf16_supported()
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
+                            enabled=mixed, cache_enabled=not torch.is_grad_enabled()):
+            return self._forward(states, candidates, completion, recurrence, frames, return_frames)
+
+    def _forward(self, states, candidates, completion, recurrence, frames, return_frames):
         if frames is None:
             frames = [None] * len(states)
         (h, anchor, src, dst, roles, operators, packed_index, padding, roots,
@@ -390,14 +417,16 @@ class Policy(nn.Module):
         # Freeze the actual workspace partition for forward and adjoint.
         workspace = (torch.cuda.mem_get_info(h.device)[0] + torch.cuda.memory_reserved(h.device)
                      - torch.cuda.memory_allocated(h.device)) if h.is_cuda else None
+        # Anchors are constant across the recurrent sweeps of this forward.
+        projected_anchor = self.block.anchor(anchor)
         def sweep(state, anchors):
             return self.block(state, anchors, src, dst, roles, operators,
                               packed_index, padding, circuits, row_offsets, workspace)
         if torch.is_grad_enabled():
             from torch.utils.checkpoint import checkpoint
         for _ in range(self.recurrence if recurrence is None else recurrence):
-            h = checkpoint(sweep,h,anchor,use_reentrant=False,preserve_rng_state=False) if torch.is_grad_enabled() else sweep(h,anchor)
-        x, q, k, _ = self.block.project(h, anchor)
+            h = checkpoint(sweep,h,projected_anchor,use_reentrant=False,preserve_rng_state=False) if torch.is_grad_enabled() else sweep(h,projected_anchor)
+        x, q, k, _ = self.block.project(h, projected_anchor, include_value=False)
         candidate_role = roots.new_tensor(ROLES["candidate"])
         lengths = [a.numel() for a in choices]
         if sum(lengths):

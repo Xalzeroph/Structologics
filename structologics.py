@@ -82,6 +82,8 @@ def main():
     p.add_argument("--header",type=Path,help="Trusted Lean imports and theory context for research or catalog")
     p.add_argument("--catalog",type=Path,help="Native declaration catalog database")
     p.add_argument("--checkpoint",type=Path)
+    p.add_argument("--curriculum-from",type=Path,help="Start a new network at the requested dimensions using a saved course, knowledge and witnessed history; do not load old weights or optimizer")
+    p.add_argument("--history",type=Path,action="append",help="Explicit relocated event history; repeat for each source")
     p.add_argument("--library",type=Path)
     p.add_argument("--premises",type=int,default=32,help="Premises per activation page (zero disables retrieval)")
     p.add_argument("--no-library",action="store_true")
@@ -105,7 +107,10 @@ def main():
         if args.command=="publish":
             print(json.dumps(publish(args.output,args.repo,args.public)),flush=True)
         return
-    if args.checkpoint and args.model_dir:p.error("use --checkpoint or --model-dir, not both")
+    if sum(x is not None for x in (args.checkpoint,args.model_dir,args.curriculum_from))>1:
+        p.error("choose one weight or curriculum source")
+    if args.curriculum_from and (args.command!="train" or not args.auto_curriculum):
+        p.error("--curriculum-from requires autonomous training")
     if args.command=="pretrain" and min(args.epochs,args.count,args.depth,args.max_arity,args.validation_count,args.support_count,args.query_count)<1:
         p.error("pretraining requires positive counts, depth and arity")
     if args.auto_curriculum and args.command!="train":p.error("automatic curriculum belongs to train")
@@ -183,15 +188,24 @@ def main():
     random.seed(args.seed)
     if args.device.startswith("cuda"):
         torch.set_float32_matmul_precision("high")
-    checkpoint=torch.load(args.checkpoint,map_location="cpu",weights_only=True) if args.checkpoint else None
+    source=args.checkpoint or args.curriculum_from
+    checkpoint=torch.load(source,map_location="cpu",weights_only=True) if source else None
+    if args.curriculum_from:
+        checkpoint.pop("model")
+        checkpoint.pop("optimizer")
+        history=checkpoint["training"]
+        history["model_generation"]=history.get("model_generation",0)+1
+        history["source_arch"]=checkpoint["arch"]
+        history["structure_updates"]=history["policy_updates"]=0
+        history["stage"]="untrained"
     exported=json.loads((args.model_dir/"config.json").read_text(encoding="utf8")) if args.model_dir else None
-    arch=checkpoint["arch"] if checkpoint else (exported["arch"] if exported else dict(width=args.width,recurrence=2,heads=args.heads,ff=args.ff or 4*args.width))
+    arch=checkpoint["arch"] if args.checkpoint else (exported["arch"] if exported else dict(width=args.width,recurrence=2,heads=args.heads,ff=args.ff or 4*args.width))
     arch=dict(arch)
     if args.recurrence is not None:arch["recurrence"]=args.recurrence
     model=Policy(**arch).to(args.device)
-    opt=torch.optim.AdamW(model.parameters(),lr=args.lr)
+    opt=torch.optim.AdamW(model.parameters(),lr=args.lr,fused=args.device.startswith("cuda"))
     seen=set(checkpoint["seen"]) if checkpoint else set()
-    if checkpoint:
+    if args.checkpoint:
         model.load_state_dict(checkpoint["model"])
         if args.command in ("train","pretrain"):
             opt.load_state_dict(checkpoint["optimizer"])
@@ -260,7 +274,8 @@ def main():
     formal_proofs=training.get("formal_proofs",0)
     replay_episodes=training.get("replay_episodes",0)
     event_path=args.output/"events.jsonl"
-    sources=training.get("event_sources",[]) if args.command=="train" else []
+    sources=(args.history or training.get("event_sources",[])) if args.command=="train" else []
+    args.model_generation=training.get("model_generation",0)
     history=EventHistory([*sources,event_path]) if args.command=="train" else None
     curriculum=None
     if args.auto_curriculum:
@@ -391,6 +406,8 @@ def main():
                                       benchmark_input_coverage=len(rows)/total,
                                       benchmark_solve_rate=metric["solved"]/total)
                 metric.update(epoch=epoch,phase="auto_curriculum" if curriculum else "bootstrap" if args.teacher else "search",thought_steps=sum(r["thought_steps"] for r in rows),construction_steps=sum(r["construction_steps"] for r in rows),operator_installs=sum(r["operator_installs"] for r in rows),probes=sum(r["probes"] for r in rows),refutation_probes=sum(r["refutation_probes"] for r in rows),discoveries=sum(r["discoveries"] for r in rows),teacher_steps=sum(r["teacher_steps"] for r in rows),exact_steps=sum(r["exact_steps"] for r in rows),neural_states=sum(r["neural_states"] for r in rows),library_size=len(lib.entries),abstraction_candidates=len(lib.patterns),seen=len(seen),peak_cuda_bytes=torch.cuda.max_memory_allocated(args.device) if args.device.startswith("cuda") else None)
+                metric["model_generation"]=args.model_generation
+                metric["parameters"]=sum(p.numel() for p in model.parameters())
                 metric["replay_episodes"]=replay_episodes
                 if curriculum:
                     metric["curriculum"]=curriculum.report()
