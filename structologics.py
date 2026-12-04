@@ -8,7 +8,7 @@ import time
 import torch
 from torch.distributions import Categorical
 from torch.nn import functional as F
-from lean_interact import LeanREPLConfig
+from lean_interact import LeanREPLConfig, LocalProject
 from math_environment import Environment, generate, actions, Task
 from research_model import Policy
 
@@ -46,7 +46,7 @@ def rollout(envs, batch, model, args, pool):
             wins[i]=won
             if state and not won: pending.append(i)
         active=pending
-    logs = [{"name":t.name,"statement":t.statement,"proved":w,"steps":s,"invalid":v,"proof":e.history if w else None} for t,w,s,v,e in zip(batch,wins,steps,invalid,envs)]
+    logs = [{"name":t.name,"statement":t.statement,"proved":w,"proof_length":len(e.history) if w else None,"steps":s,"invalid":v,"proof":e.history if w else None} for t,w,s,v,e in zip(batch,wins,steps,invalid,envs)]
     return records,wins,logs,time.perf_counter()-start
 
 def main():
@@ -54,6 +54,7 @@ def main():
     p.add_argument("command",choices=["train","eval","smoke"])
     p.add_argument("--device",default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--lean-version",default="v4.19.0")
+    p.add_argument("--lean-project",type=Path,help="Built Lake project compatible with the benchmark")
     p.add_argument("--width",type=int,default=128)
     p.add_argument("--heads",type=int,default=4)
     p.add_argument("--recurrence",type=int,default=2)
@@ -79,7 +80,7 @@ def main():
         model.load_state_dict(torch.load(args.checkpoint,map_location=args.device,weights_only=True))
     model.train(args.command=="train")
     opt=torch.optim.AdamW(model.parameters(),lr=args.lr)
-    config=LeanREPLConfig(lean_version=args.lean_version)
+    config=LeanREPLConfig(project=LocalProject(directory=str(args.lean_project.resolve()))) if args.lean_project else LeanREPLConfig(lean_version=args.lean_version)
     if args.command=="smoke":
         env=Environment(config)
         state=env.start(Task("∀ P : Prop, P → P"))
@@ -89,6 +90,8 @@ def main():
         logits,v=model(["P : Prop\n⊢ P"],[["assumption","intro"]])
         print(json.dumps({"verified":won,"device":str(v.device),"parameters":sum(x.numel() for x in model.parameters())}))
         return
+    if args.command=="train" and args.tasks:
+        p.error("external datasets are evaluation-only in the autonomous track")
     if args.command=="train" and args.policy!="neural":
         p.error("training requires neural policy")
     envs=[Environment(config) for _ in range(args.workers)]
@@ -112,6 +115,10 @@ def main():
                         opt.step()
                 all_logs.extend(logs);elapsed+=dt
             metric={"epoch":ep,"count":len(all_logs),"success_rate":sum(x["proved"] for x in all_logs)/len(all_logs),"actions_per_second":sum(x["steps"] for x in all_logs)/max(elapsed,1e-9),"invalid_rate":sum(x["invalid"] for x in all_logs)/max(sum(x["steps"] for x in all_logs),1),"rollout_seconds":elapsed}
+            metric["proofs_per_second"]=sum(x["proved"] for x in all_logs)/max(elapsed,1e-9)
+            metric["device"]=str(args.device)
+            metric["peak_cuda_bytes"]=torch.cuda.max_memory_allocated(args.device) if str(args.device).startswith("cuda") else None
+            metric["mean_success_proof_length"]=sum(x["proof_length"] or 0 for x in all_logs)/max(sum(x["proved"] for x in all_logs),1)
             print(json.dumps(metric),flush=True)
             with (args.output/"metrics.jsonl").open("a",encoding="utf8") as f: f.write(json.dumps(metric)+"\n")
             with (args.output/"attempts.jsonl").open("a",encoding="utf8") as f:

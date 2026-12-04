@@ -36,7 +36,7 @@ Use separate train/eval seed namespaces, structural deduplication, held-out form
 
 Implemented metrics: per-attempt kernel-replayed proof success rate, action throughput, invalid action rate, elapsed rollout time and proof traces. Planned: solve@wall-clock / solve@FLOP curves, pass@k with independent attempts, proof size, peak VRAM, GPU utilization, sample efficiency, confidence intervals and cross-theory abstraction gain.
 
-External tasks are accepted via --tasks JSONL, each row having name, statement (Lean proposition without theorem declaration), imports (optional trusted Lean imports). Do not supply untrusted commands. Native dataset conversion and version-matched Mathlib setup are pending. Public benchmarks are evaluation-only in the no-human-data track.
+External tasks are accepted via --tasks JSONL, each row having name, statement (Lean proposition without theorem declaration), imports (optional trusted Lean imports). Do not supply untrusted commands. The benchmark importer exports supported admitted declarations and a manifest with excluded IDs. The evaluation CLI accepts --lean-project pointing at an already built compatible Lake project. Actual end-to-end public benchmark runs remain pending. Public benchmarks are evaluation-only in the no-human-data track.
 
 | Benchmark | Purpose | Source |
 |---|---|---|
@@ -56,3 +56,10 @@ Do not claim public benchmark results until actual evaluation completes. Run the
 - LeanDojo: https://leandojo.org/
 - DreamCoder: https://arxiv.org/abs/2006.08381
 
+
+## Public benchmark ingestion
+
+Use the pinned revision of the chosen dataset and a compatible, built Lake project. The importer records unsupported declarations rather than silently calling them solved. Report excluded problems and total coverage.
+
+    structologics-benchmark --dataset brando/minif2f-lean4 --revision COMMIT_SHA --split test --output runs/minif2f.jsonl
+    structologics eval --tasks runs/minif2f.jsonl --lean-project PATH_TO_BUILT_PROJECT --checkpoint runs/train/model.pt --output runs/minif2f

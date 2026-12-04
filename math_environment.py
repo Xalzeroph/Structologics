@@ -9,6 +9,10 @@ class Task:
     statement: str
     imports: str = ""
     name: str = ""
+    declaration: bool = False
+
+    def prefix(self, name):
+        return f"theorem {name} {self.statement}" if self.declaration else f"theorem {name} : {self.statement}"
 
 def generate(seed, depth):
     """Generate constructive propositional conjectures without human proof data."""
@@ -54,7 +58,7 @@ class Environment:
             response = self.server.run(Command(cmd=task.imports))
             if errors(response): raise RuntimeError(str(response))
             self.base = response.env
-        response = self.server.run(Command(cmd=f"theorem research_goal : {task.statement} := by sorry", env=self.base))
+        response = self.server.run(Command(cmd=task.prefix("research_goal") + " := by sorry", env=self.base))
         if errors(response) or len(response.sorries or []) != 1:
             raise RuntimeError(str(response))
         self.state = response.sorries[0].proof_state
@@ -72,6 +76,6 @@ class Environment:
             return self.goals, False, True
         # Replay from the clean environment, never from the admitted placeholder.
         proof = "\n  ".join(self.history)
-        result = self.server.run(Command(cmd=f"theorem research_verified : {self.task.statement} := by\n  {proof}", env=self.base))
+        result = self.server.run(Command(cmd=self.task.prefix("research_verified") + f" := by\n  {proof}", env=self.base))
         verified = not errors(result) and not (getattr(result,"sorries",None) or []) and not any("sorry" in m.data.lower() for m in (getattr(result,"messages",None) or []))
         return self.goals, verified, True
