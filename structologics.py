@@ -307,6 +307,7 @@ def main():
                         if len(data)==args.count:break
                     if len(data)!=args.count:raise RuntimeError("generated task space exhausted; increase depth or change family")
                 start=time.perf_counter();rows=[];recovery=[];synthetic=[]
+                initial_bytes=sum(f.stat().st_size for f in args.output.iterdir() if f.is_file())
                 if args.device.startswith("cuda"):torch.cuda.reset_peak_memory_stats(args.device)
                 work=deque((data[k:k+args.workers],args.teacher) for k in range(0,len(data),args.workers))
                 while work:
@@ -364,6 +365,20 @@ def main():
                             formal_proofs+=int(s.proof is not None)
                             seen.add(s.task.key)
                             if s.proof and not args.no_library:lib.add(s.task,s.proof,s.root.graph)
+                    if curriculum:
+                        import psutil
+                        # All native branch handles are dead at this boundary.
+                        # Retire the largest owned workers only if another
+                        # resident batch would exceed available physical RAM.
+                        resident=sorted(((e.server.get_memory_usage(),i,e) for i,e in enumerate(envs)),reverse=True)
+                        total=sum(m for m,_,_ in resident)*1024**2
+                        available=psutil.virtual_memory().available
+                        for mb,_,env in resident:
+                            if total<=available:break
+                            env.close()
+                            env.bases.clear()
+                            total-=mb*1024**2
+                            available+=mb*1024**2
                 metric=summary(rows,time.perf_counter()-start)
                 if args.tasks:
                     manifest_path=args.tasks.with_suffix(".manifest.json")
@@ -396,8 +411,16 @@ def main():
                     if curriculum:
                         training.update(curriculum=curriculum.snapshot(),library_source=str((args.output/"library.jsonl").resolve()) if not args.no_library else None,
                                         catalog_source=str(args.catalog.resolve()) if args.catalog else None)
+                    pending_checkpoint=args.output/"model.pending"
                     torch.save(dict(arch=arch,model=model.state_dict(),optimizer=opt.state_dict(),
-                                    seen=sorted(seen),training=training),args.output/"model.pt")
+                                    seen=sorted(seen),training=training),pending_checkpoint)
+                    pending_checkpoint.replace(args.output/"model.pt")
+                    if curriculum and args.epochs==0:
+                        import shutil
+                        grown=sum(f.stat().st_size for f in args.output.iterdir() if f.is_file())-initial_bytes
+                        if shutil.disk_usage(args.output).free<=max(grown, (args.output/"model.pt").stat().st_size):
+                            print(json.dumps({"stop_reason":"insufficient_disk_for_next_round","round":curriculum.round}),flush=True)
+                            break
     finally:
         for e in envs:e.close()
         lib.close()

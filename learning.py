@@ -350,8 +350,10 @@ def train_witnesses(model, opt, searches, args, historical=()):
         losses = []
         for kind, obj, target in batch:
             if kind == "witness":
-                losses.append(-torch.stack([
-                    out[t.decision][0].float().log_softmax(0)[t.index] for t in obj]).sum())
+                trace_mass=-torch.stack([
+                    out[t.decision][0].float().log_softmax(0)[t.index] for t in obj]).sum()
+                values=torch.stack([out[t.decision][1].float() for t in obj])
+                losses.append(trace_mass+F.softplus(-values).mean())
             elif kind == "value":
                 value = out[obj][1].float()
                 losses.append(F.binary_cross_entropy_with_logits(value, value.new_tensor(target)))
@@ -452,7 +454,10 @@ class EventHistory:
         from search import Decision, Trace
 
         graphs, decisions, traces, bad = {}, {}, {}, {}
-        outcomes = {(r["decision"], r["index"]): r for r in rows if r["type"] == "outcome"}
+        from collections import defaultdict
+        outcomes = defaultdict(list)
+        for r in rows:
+            if r["type"]=="outcome":outcomes[r["decision"]].append(r)
         for row in rows:
             kind = row["type"]
             if kind == "observation":
@@ -463,8 +468,8 @@ class EventHistory:
                              prefix, None, tuple(row["proposal_logp"]),
                              row["value"], row["score_seconds"])
                 decisions[d.id] = d
-                for index in range(len(d.candidates)):
-                    outcome = outcomes.get((d.id, index))
+                for outcome in outcomes[d.id]:
+                    index=outcome["index"]
                     if outcome is not None:
                         traces[d.id, index] = Trace(
                             d, index, (prefix.log_probability if prefix else 0.)+d.logp[index],

@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "structologics"
-version = "0.20.0"
+version = "0.21.0"
 requires-python = ">=3.11"
-dependencies = ["torch>=2.5", "lean-interact>=0.11.5,<0.12", "datasets>=3", "huggingface-hub", "safetensors"]
+dependencies = ["torch>=2.5", "lean-interact>=0.11.5,<0.12", "datasets>=3", "huggingface-hub", "safetensors", "psutil"]
 [project.scripts]
 structologics = "structologics:main"
 structologics-benchmark = "benchmarks:main"

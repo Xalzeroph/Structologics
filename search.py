@@ -9,7 +9,6 @@ import random
 import time
 
 import torch
-from torch.nn.utils.rnn import pad_sequence
 
 from math_environment import actions, premise_actions, RejectedConjecture
 from structural_core import Graph, Program, carry_circuits
@@ -123,6 +122,7 @@ class Search:
         self.proof = self.finished = self.error = self.stop_reason = self.rejection = None
         self.examples, self.decisions, self.events, self.sampled = [], [], [], []
         self.rejected_actions = {}
+        self.native_rejections = set()
         self.winner = None
         self.started = time.perf_counter()
         self.work = {}
@@ -179,8 +179,13 @@ class Search:
         return trace
 
     def pop(self):
-        event = heapq.heappop(self.frontier)[-1]
-        action = event.decision.candidates[event.index]
+        while self.frontier:
+            event = heapq.heappop(self.frontier)[-1]
+            action = event.decision.candidates[event.index]
+            if self.args.strategy!="frontier" or (event.node.handle,action) not in self.native_rejections:
+                break
+        else:
+            return None
         kind = self.kind(action)
         if kind == "think":
             self.thought_steps += 1
@@ -304,6 +309,8 @@ def prepare(s, node, program, page):
         graph = program.observe(graph)
     if page.more:
         candidates += ("more",)
+    if s.args.strategy == "frontier" and program is None:
+        candidates = tuple(a for a in candidates if (node.handle,a) not in s.native_rejections)
     return graph, tuple(dict.fromkeys(candidates))
 
 
@@ -339,7 +346,8 @@ def score(model, ready, args):
         with torch.inference_mode():
             logits, values, frames = model(obs, aa, recurrence=1, frames=frames, return_frames=True)
             scores = mixed_log_probs(logits, args.exploration)
-            logp = [tuple(x) for x in pad_sequence(scores, batch_first=True).cpu().tolist()]
+            logp = torch.cat(scores).cpu().split([len(a) for a in aa])
+            logp = [tuple(row.tolist()) for row in logp]
             vals = values.float().sigmoid().cpu().tolist()
     else:
         logp = [(-math.log(len(a)),) * len(a) for a in aa]
@@ -407,6 +415,8 @@ def run_batch(envs, tasks, model, args, pool, library):
                     if child is None:
                         s.invalid += 1
                         s.reject(event)
+                        if args.strategy == "frontier":
+                            s.native_rejections.add((event.node.handle,submitted))
                         if args.strategy == "sample":
                             s.stop_reason = "sample_rejected"
                     elif won:
@@ -436,6 +446,9 @@ def run_batch(envs, tasks, model, args, pool, library):
                 s.finish()
                 continue
             event = s.pop()
+            if event is None:
+                s.finish()
+                continue
             action = event.decision.candidates[event.index]
             kind = s.kind(action)
             if kind in ("think", "more", "open", "open_operator", "open_probe", "open_refutation", "open_discovery", "install", "emit"):

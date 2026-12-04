@@ -59,7 +59,7 @@ class CognitiveBlock(nn.Module):
         return (q * rk).sum(-1).float() / math.sqrt(self.head_dim) + self.role_bias(role).float()
 
     def forward(self, h, anchor, src, dst, role, operator, packed_index,
-                padding, circuits, row_offsets):
+                padding, circuits, row_offsets, workspace):
         _, width = h.shape
         x, q, k, v = self.project(h, anchor)
         batch, size = padding.shape
@@ -73,12 +73,10 @@ class CognitiveBlock(nn.Module):
         # Every receiver still reads its complete active source domain.
         # Partition receivers by available workspace, not by semantic locality.
         tile = size
-        if h.is_cuda:
-            free = torch.cuda.mem_get_info(h.device)[0]
-            available = free + torch.cuda.memory_reserved(h.device) - torch.cuda.memory_allocated(h.device)
+        if workspace is not None:
             # Score, corrected score, masked score, softmax and its adjoint.
             row_bytes = batch * size * self.heads * (4 * torch.finfo(torch.float32).bits // 8 + 2 * v.element_size())
-            tile = min(size, max(1, available // max(1, row_bytes)))
+            tile = min(size, max(1, workspace // max(1, row_bytes)))
         if tile < size and torch.is_grad_enabled():
             from torch.utils.checkpoint import checkpoint
         reads = []
@@ -115,7 +113,7 @@ class CognitiveBlock(nn.Module):
         u = h + self.out(code[operator] * m)
         if circuits:
             ids = torch.tensor([r for r, _, _, _ in circuits], device=h.device)
-            payload = torch.stack([self.kernel(g, root, offset, x, q, k, code)
+            payload = torch.stack([self.kernel(g, root, offset, x, q, k, code, workspace)
                                    for _, g, root, offset in circuits]).to(h.dtype)
             u = u.index_copy(0, ids, h[ids]+payload)
         gate, value = self.up(self.ffnorm(u)).chunk(2, dim=-1)
@@ -131,7 +129,7 @@ class CognitiveBlock(nn.Module):
         return score.logsumexp(-1)
 
 
-    def kernel(self, graph, root, offset, x, q, k, code):
+    def kernel(self, graph, root, offset, x, q, k, code, workspace):
         """Apply a generated finite weighted operator kernel to its actual input.
 
         The two sufficient moments are log mass and normalized weighted vector.
@@ -140,7 +138,7 @@ class CognitiveBlock(nn.Module):
         """
         width = x.shape[-1]
         value_weight = self.qkv.weight[2 * width:]
-        free = torch.cuda.mem_get_info(x.device)[0] if x.is_cuda else None
+        free = workspace
         domains = {}
 
         def domain(index):
@@ -387,11 +385,28 @@ class Policy(nn.Module):
             frames = [None] * len(states)
         (h, anchor, src, dst, roles, operators, packed_index, padding, roots,
          choices, masked, identities, arenas, sizes, circuits, row_offsets) = self.pack(states, candidates, completion, frames)
+        # Rematerialize deterministic recurrent sweeps instead of retaining
+        # every dense attention intermediate through the replay DAG.
+        # Freeze the actual workspace partition for forward and adjoint.
+        workspace = (torch.cuda.mem_get_info(h.device)[0] + torch.cuda.memory_reserved(h.device)
+                     - torch.cuda.memory_allocated(h.device)) if h.is_cuda else None
+        def sweep(state, anchors):
+            return self.block(state, anchors, src, dst, roles, operators,
+                              packed_index, padding, circuits, row_offsets, workspace)
+        if torch.is_grad_enabled():
+            from torch.utils.checkpoint import checkpoint
         for _ in range(self.recurrence if recurrence is None else recurrence):
-            h = self.block(h, anchor, src, dst, roles, operators, packed_index, padding, circuits, row_offsets)
+            h = checkpoint(sweep,h,anchor,use_reentrant=False,preserve_rng_state=False) if torch.is_grad_enabled() else sweep(h,anchor)
         x, q, k, _ = self.block.project(h, anchor)
         candidate_role = roots.new_tensor(ROLES["candidate"])
-        logits = [self.block.read(q, k, root, a, candidate_role) for root, a in zip(roots, choices)]
+        lengths = [a.numel() for a in choices]
+        if sum(lengths):
+            all_candidates = torch.cat(choices)
+            receivers = torch.repeat_interleave(roots, roots.new_tensor(lengths),output_size=sum(lengths))
+            scores = self.block.read(q,k,receivers,all_candidates,candidate_role)
+            logits = list(scores.split(lengths))
+        else:
+            logits = [q.new_empty((0,)) for _ in choices]
         value = self.value(x[roots]).squeeze(-1)
         if completion:
             if not masked:
