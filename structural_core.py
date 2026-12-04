@@ -136,7 +136,7 @@ def anti_unify(a:Graph,ai:int,b:Graph,bi:int):
         x,y=a.nodes[i],b.nodes[j]
         if x.kind==y.kind and (x.label==y.label or (x.kind in ("lam","forall","let") and structural_label(x)==structural_label(y))) and len(x.children)==len(y.children):
             children=tuple(visit(u,v) for u,v in zip(x.children,y.children))
-            result=out.add(x.kind,x.label,children)
+            result=out.add(x.kind,structural_label(x) if x.kind in ("lam","forall","let") else x.label,children)
         else:
             hole=len(holes)
             holes[hole]=(i,j)

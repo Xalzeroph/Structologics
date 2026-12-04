@@ -41,10 +41,21 @@ class Task:
 
 def generate(seed, depth, family="logic",max_arity=2):
     """Procedural tasks only, no human theorem corpus or pretrained weights."""
-    if family=="construction":
+    if family in ("construction","object","refutation"):
         from construction import generate as generate_problem
-        statement,witness=generate_problem(seed,depth,max_arity).lean_problem()
-        return Task(statement,name=str(seed),family=family,witness=witness)
+        problem=generate_problem(seed,depth,max_arity)
+        if family=="refutation":
+            r=random.Random(seed)
+            while True:
+                unreachable=[i for i in range(len(problem.types)) if i not in problem.distance]
+                if unreachable:break
+                problem=generate_problem(r.getrandbits(64),depth,max_arity)
+            goal=r.choice([i for i in unreachable if problem.producers[i]] or unreachable)
+            statement,witness=problem.lean_countermodel(goal)
+            return Task(statement,name=str(seed),family=family,witness=witness,intent="refute")
+        statement,witness=problem.lean_problem("Type" if family=="object" else "Prop")
+        return Task(statement,name=str(seed),family=family,witness=witness,
+                    intent="construct" if family=="object" else "prove")
     r = random.Random(seed)
     if family == "arithmetic":
         n,m,k = (r.randrange(2**(depth+1)) for _ in range(3))
@@ -77,11 +88,12 @@ def generate(seed, depth, family="logic",max_arity=2):
             body=derive(context+[(name,typ)],max(0,n-1))
             return f"({typ} → {body})"
         if rule=="and":
-            trace.append("constructor")
+            trace.append("apply And.intro")
             left=derive(context,n-1)
             right=derive(context,n-1)
             return f"({left} ∧ {right})"
-        trace.append(side:=r.choice(("left","right")))
+        side=r.choice(("left","right"))
+        trace.append("apply Or.inl" if side=="left" else "apply Or.inr")
         target=derive(context,n-1)
         alternative=sample(r.randrange(depth+1))
         return f"({target} ∨ {alternative})" if side=="left" else f"({alternative} ∨ {target})"
@@ -95,6 +107,7 @@ class State:
     goals: tuple[str,...]
     graph: Graph
     path: tuple[str,...] = ()
+    eliminable: tuple[str,...] = ()
 
     @property
     def observation(self):
@@ -151,11 +164,24 @@ class Library:
                         if holes and len(pattern.nodes)>1:
                             sig=pattern_signature(pattern)
                             if sig not in self.patterns:
-                                closed=a.closed_nodes()
-                                indices=dict.fromkeys(i for i,_ in holes.values() if closed[i])
-                                proposals=[Task(f"sl_abstract {lemma.name} {i}",
-                                                name=f"{lemma.name}:{i}",family="abstraction")
-                                           for i in indices]
+                                # Generate the joint abstraction first, then its
+                                # single-hole specializations. Both source sides
+                                # are considered; shared holes are deduplicated.
+                                proposals=[]
+                                for source,side,side_index in ((lemma,a,0),(other,b,1)):
+                                    closed=side.closed_nodes()
+                                    indices=sorted({pair[side_index] for pair in holes.values()
+                                                    if closed[pair[side_index]] and
+                                                    side.nodes[pair[side_index]].kind!="sort"})
+                                    groups=([indices] if len(indices)>1 else [])+[[i] for i in indices]
+                                    # Prefer value holes over higher-order operator
+                                    # holes, but retain the latter in the queue.
+                                    groups.sort(key=lambda g:(not all(side.nodes[i].kind=="lit" for i in g),len(g)))
+                                    for group in groups:
+                                        suffix=" ".join(map(str,group))
+                                        proposals.append(Task(f"sl_abstract {source.name} {suffix}",
+                                                              name=f"{source.name}:{suffix}",family="abstraction",
+                                                              intent="construct" if source.task.intent=="construct" else "prove"))
                                 self.patterns[sig]=dict(graph=pattern.wire(),sources=[key,other.task.key],
                                                         status="syntactic_candidate",
                                                         proposals=[asdict(task) for task in proposals])
@@ -201,42 +227,52 @@ class Library:
         pending.replace(patterns)
 
 def actions(state,lemmas=()):
-    """Use known structural rules directly; learn only unresolved choices."""
+    """Use exact reductions and native structural construction references."""
     graph=state.graph
     name_counts=Counter(n for n in graph.locals if n.isidentifier())
-    names=list(name_counts)
+    names=tuple(n for n,c in name_counts.items() if c==1)
     goal=graph.nodes[graph.roots[0]]
     target_id=goal.children[0]
     target=graph.nodes[target_id]
     fresh="h"+str(len(state.path))
-    while fresh in names:fresh+="_"
+    while fresh in name_counts:fresh+="_"
     for local_id in goal.children[1:]:
         local=graph.nodes[local_id]
         name=local.label.split(":",1)[0]
         if local.kind=="local" and local.children[0]==target_id and name_counts[name]==1:
             return ("exact "+name,)
+    if not state.path and len(graph.roots)==1 and target.kind=="forall":
+        from construction import horn_certificate
+        cert=horn_certificate(graph,target_id)
+        if cert:return (cert,)
     if target.kind=="forall":return ("intro "+fresh,)
-    def head(i):
-        arguments=[]
-        while graph.nodes[i].kind=="app":
-            i,arg=graph.nodes[i].children
-            arguments.append(arg)
-        n=graph.nodes[i]
-        return n.label.split(":",1)[0] if n.kind=="const" else "",list(reversed(arguments))
-    symbol,args=head(target_id)
-    if symbol=="And":return ("constructor",)
-    if symbol=="Eq" and len(args)>=2 and args[-1]==args[-2]:return ("rfl",)
-    result=["assumption","rfl","intro "+fresh,"constructor","decide","contradiction","simp",
-            "exact default","infer_instance","solve_by_elim"]
-    if symbol=="Or":result.extend(("left","right"))
-    for n in names:result.extend(f"{op} {n}" for op in ("exact","apply","cases"))
+    i=target_id
+    args=[]
+    while graph.nodes[i].kind=="app":
+        i,arg=graph.nodes[i].children
+        args.append(arg)
+    n=graph.nodes[i]
+    if not state.path and len(graph.roots)==1 and n.kind=="const" and n.label.split(":",1)[0]=="Not" and len(args)==1:
+        from construction import horn_certificate
+        cert=horn_certificate(graph,args[0],refute=True)
+        if cert:return (cert,)
+    if n.kind=="const" and n.label.split(":",1)[0]=="Eq" and len(args)>=2 and args[0]==args[1]:
+        return ("rfl",)
+    result=["apply "+graph.nodes[i].label for i in graph.roots if graph.nodes[i].kind=="premise"]
+    result.extend(("assumption","rfl","intro "+fresh,"decide","contradiction","simp",
+                   "exact default","infer_instance","solve_by_elim"))
+    result.extend("apply "+n for n in names)
+    eliminable=set(state.eliminable)
+    result.extend(f"{op} {n}" for n in names if n in eliminable for op in ("cases","induction"))
     if any(n.kind=="const" and n.label.split(":",1)[0]=="Nat" for n in graph.nodes):
         result.append("omega")
-        result.extend(f"induction {n}" for n in names)
-    return tuple(dict.fromkeys(result+list(premise_actions(lemmas))))
+    result.extend(premise_actions(lemmas))
+    return tuple(dict.fromkeys(result))
+
 
 def premise_actions(lemmas):
-    return tuple(dict.fromkeys(f"{op} {l.name}" for l in lemmas for op in ("apply","exact")))
+    return tuple(dict.fromkeys("apply "+l.name for l in lemmas))
+
 
 def errors(response):
     return (response.__class__.__name__=="LeanError" or
@@ -301,24 +337,33 @@ class Environment:
         return self.graph_from_response(response)
 
     @staticmethod
-    def graph_from_response(response):
+    def payload_from_response(response):
         for msg in response.messages:
             if "SLGRAPH:" in msg.data:
                 payload=msg.data.split("SLGRAPH:",1)[1]
-                return Graph.from_wire(json.loads(payload))
+                return json.loads(payload)
         raise RuntimeError("Lean did not return a native expression graph")
+
+    @staticmethod
+    def graph_from_response(response):
+        return Graph.from_wire(Environment.payload_from_response(response))
+
+    @staticmethod
+    def state_from_response(response,handle,goals,path):
+        payload=Environment.payload_from_response(response)
+        return State(handle,tuple(goals),Graph.from_wire(payload),path,tuple(payload["eliminable"]))
 
     def observe(self,handle,goals,path):
         response=self.run(ProofStep(tactic="sl_observe",proof_state=handle))
         if errors(response):raise RuntimeError(str(response))
-        return State(handle,tuple(goals),self.graph_from_response(response),path)
+        return self.state_from_response(response,handle,goals,path)
     def expand(self,state,action):
         response=self.run(ProofStep(tactic="sl_step "+action,proof_state=state.handle),allow_tactic_failure=True)
         if errors(response) or getattr(response,"proof_state",None) is None or response.proof_status.startswith("Error"):
             return None,False
         path=state.path+(action,)
         if response.goals:
-            return State(response.proof_state,tuple(response.goals),self.graph_from_response(response),path),False
+            return self.state_from_response(response,response.proof_state,response.goals,path),False
         child=State(response.proof_state,(),Graph((),()),path)
         proof="\n  ".join(child.path)
         verified=self.run(Command(cmd=self.task.prefix("research_verified")+" := by\n  "+proof,env=self.base))

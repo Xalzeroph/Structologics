@@ -21,7 +21,7 @@ def closure(initial, rules, n):
             waiting[x].append(i)
     distance = dict.fromkeys(initial, 0)
     witness = {}
-    queue = deque(initial)
+    queue = deque(distance)
     while queue:
         x = queue.popleft()
         for i in waiting[x]:
@@ -33,6 +33,84 @@ def closure(initial, rules, n):
                     witness[output] = i
                     queue.append(output)
     return distance, witness
+
+
+def derivation_bindings(available,rules,distance,witness,goal,rule_names):
+    """Yield the required shared proof DAG in topological derivation order."""
+    available=dict(available)
+    needed=set()
+    pending=[goal]
+    while pending:
+        x=pending.pop()
+        if x in available or x in needed:continue
+        needed.add(x)
+        pending.extend(rules[witness[x]][0])
+    bindings=[]
+    for x in distance:
+        if x not in needed:continue
+        rule=witness[x]
+        domains,_=rules[rule]
+        name=f"sl_v{x}"
+        source=" ".join([rule_names[rule],*(available[i] for i in domains)])
+        bindings.append((x,name,source))
+        available[x]=name
+    return bindings,available[goal]
+
+
+def countermodel_term(premises,distance,n,hypothesis):
+    """Build a certificate from the same exact closure, in premise order."""
+    model=["True" if i in distance else "False" for i in range(n)]
+    witnesses=[]
+    for domains,output in premises:
+        names=[f"p{i}" for i in range(len(domains))]
+        body=("True.intro" if output in distance else
+              names[next(i for i,d in enumerate(domains) if d not in distance)])
+        witnesses.append("(fun "+" ".join(names)+" => "+body+")" if names else body)
+    return " ".join([hypothesis,*model,*witnesses])
+
+
+def horn_certificate(graph,root,refute=False):
+    """Exact solution of a closed, universally quantified atomic Horn formula.
+
+    Decode native binder incidences, not printed terms or curriculum metadata.
+    The existing closure algorithm is the sole reachability authority. The
+    returned term must still be elaborated and certified by Lean.
+    """
+    domains,output=graph.telescope(root)
+    n=0
+    for domain in domains:
+        node=graph.nodes[domain]
+        if node.kind!="sort":break
+        if refute and node.label!="Lean.Level.zero":return None
+        n+=1
+    if not n:return None
+    def atom(index,depth):
+        node=graph.nodes[index]
+        if node.kind!="bvar":return None
+        i=depth-1-int(node.label)
+        return i if 0<=i<n else None
+    goal=atom(output,len(domains))
+    if goal is None:return None
+    premises=[]
+    for d,domain in enumerate(domains[n:],n):
+        inner,result=graph.telescope(domain)
+        args=tuple(atom(index,d+j) for j,index in enumerate(inner))
+        out=atom(result,d+len(inner))
+        if out is None or None in args:return None
+        premises.append((args,out))
+    initial=[out for args,out in premises if not args]
+    rules=[(args,out) for args,out in premises if args]
+    distance,witness=closure(initial,rules,n)
+    if refute:
+        if goal in distance:return None
+        return "exact (fun h => "+countermodel_term(premises,distance,n,"h")+")"
+    if goal not in distance:return None
+    names=[f"sl_h{i}" for i in range(len(domains))]
+    available={out:names[n+i] for i,(args,out) in enumerate(premises) if not args}
+    rule_names=[names[n+i] for i,(args,out) in enumerate(premises) if args]
+    bindings,result=derivation_bindings(available,rules,distance,witness,goal,rule_names)
+    body="".join(f"let {name} := {source}; " for _,name,source in bindings)+result
+    return "exact (fun "+" ".join(names)+" => "+body+")"
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,42 +141,32 @@ class Construction:
         best = min(costs)
         return graph, actions, tuple(i for i,c in enumerate(costs) if c == best)
 
-    def lean_problem(self):
-        """Compile the same object into a theorem and a shared proof DAG.
-
-        The emitted witness is only bootstrap data; Lean must check it.
-        """
-        n = len(self.types)
-        symbols = [f"T{i}" for i in range(n)]
+    def lean_statement(self, goal, sort="Prop"):
+        symbols = [f"T{i}" for i in range(len(self.types))]
         premises = [symbols[i] for i in self.initial]
         premises.extend("("+" → ".join([*(symbols[i] for i in domains),
                                          symbols[output]])+")"
                         for domains, output in self.rules)
-        statement = ("∀ ("+" ".join(symbols)+" : Prop), "+
-                     " → ".join([*premises, symbols[self.goal]]))
-        trace = [f"intro h{i}" for i in range(n+len(premises))]
-        available = {x:f"h{n+i}" for i,x in enumerate(self.initial)}
-        needed = set()
-        pending = [self.goal]
-        while pending:
-            x = pending.pop()
-            if x in available or x in needed:
-                continue
-            needed.add(x)
-            pending.extend(self.rules[self.witness[x]][0])
-        # BFS insertion order of distance is nondecreasing proof height.
-        for x in self.distance:
-            if x not in needed:
-                continue
-            rule = self.witness[x]
-            domains, _ = self.rules[rule]
-            name = f"sl_v{x}"
-            source = " ".join([f"h{n+len(self.initial)+rule}",
-                               *(available[i] for i in domains)])
-            trace.append(f"have {name} : h{x} := {source}")
-            available[x] = name
-        trace.append("exact "+available[self.goal])
-        return statement, tuple(trace)
+        statement = ("∀ ("+" ".join(symbols)+" : "+sort+"), "+
+                     " → ".join([*premises, symbols[goal]]))
+        return statement, len(premises)
+
+    def lean_problem(self, sort="Prop"):
+        """Compile the same construction into a proposition or object type."""
+        n = len(self.types)
+        statement, premise_count = self.lean_statement(self.goal, sort)
+        trace = [f"intro h{i}" for i in range(n+premise_count)]
+        available={x:f"h{n+i}" for i,x in enumerate(self.initial)}
+        names=[f"h{n+len(self.initial)+i}" for i in range(len(self.rules))]
+        bindings,result=derivation_bindings(available,self.rules,self.distance,self.witness,self.goal,names)
+        trace.extend(f"have {name} : h{x} := {source}" for x,name,source in bindings)
+        trace.append("exact "+result)
+        return statement,tuple(trace)
+
+    def lean_countermodel(self,goal):
+        statement,_=self.lean_statement(goal)
+        premises=[((),x) for x in self.initial]+list(self.rules)
+        return statement,("intro h0","exact "+countermodel_term(premises,self.distance,len(self.types),"h0"))
 
 
 def generate(seed, compositions, max_arity):

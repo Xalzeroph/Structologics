@@ -1,6 +1,6 @@
 """Whole-state construction search with lazy, fair knowledge activation."""
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from concurrent.futures import FIRST_COMPLETED, wait
 from itertools import count, islice
 import heapq
@@ -18,7 +18,8 @@ class Example:
     observation: Graph
     candidates: tuple
     target: int | None
-    solved: float
+    solved: float | None
+    rejected: tuple[int,...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +83,7 @@ class Search:
         self.stop_reason = None
         self.rejection = None
         self.examples = []
+        self.rejected_actions = {}
         self.observations = []
         self.started = time.perf_counter()
 
@@ -103,7 +105,7 @@ class Search:
         for i,logp in enumerate(log_probabilities):
             cumulative=base+logp
             priority=cumulative-math.log(depth)
-            if self.teacher_edge(node,candidates[i]):
+            if self.teacher_edge(node,candidates[i]) or (not node.path and candidates[i].startswith("exact sl_lift ")):
                 priority=math.inf
             self.push(Action(node,observation,candidates,i,trace,cumulative,depth),priority,value)
 
@@ -131,6 +133,13 @@ class Search:
                 or self.resource_steps>=self.args.horizon
                 or time.perf_counter()-self.started>=self.args.seconds)
 
+    def reject(self,event):
+        if self.args.command=="train":
+            key=id(event.candidates)
+            _,_,indices=self.rejected_actions.setdefault(
+                key,(event.observation,event.candidates,set()))
+            indices.add(event.index)
+
     def finish(self):
         self.finished=time.perf_counter()
         if self.stop_reason is None:
@@ -141,6 +150,17 @@ class Search:
                               "frontier_exhausted")
         if self.proof is None and self.root_candidates and not self.error:
             self.examples=[Example(self.root_observation,self.root_candidates,None,0.)]
+        if self.rejected_actions:
+            for i,e in enumerate(self.examples):
+                group=self.rejected_actions.pop(id(e.candidates),None)
+                if group is not None:
+                    indices=group[2]
+                    if len(indices)<len(e.candidates):
+                        self.examples[i]=replace(e,rejected=tuple(sorted(indices)))
+            for observation,candidates,indices in self.rejected_actions.values():
+                if len(indices)<len(candidates):
+                    self.examples.append(Example(observation,candidates,None,None,tuple(sorted(indices))))
+            self.rejected_actions.clear()
         # Drop unconsumed retrieval generators before updating the proof library.
         self.frontier.clear()
 
@@ -170,6 +190,8 @@ def prepare(s,node,trace,continuation,args,library):
     graph=node.graph
     if continuation is None:
         candidates=actions(node)
+        if not node.path and s.task.family=="abstraction" and s.task.statement.startswith("sl_abstract "):
+            candidates=("exact sl_lift "+s.task.statement.removeprefix("sl_abstract "),)+candidates
         depth=(trace.depth if trace else 0)+1
         mass=0.
         stream=None
@@ -243,6 +265,7 @@ def score(model, ready, args, library):
 
 def run_batch(envs,tasks,model,args,pool,library):
     """Event-driven CPU branches, ready-state GPU batches, lazy premise pages."""
+    if library.catalog:library.catalog.clear_active_graphs()
     searches=[Search(e,t,args) for e,t in zip(envs,tasks)]
     lemmas=() if args.no_library else library.ordered
     pending={}
@@ -267,6 +290,7 @@ def run_batch(envs,tasks,model,args,pool,library):
                     child,won=result
                     if child is None:
                         s.invalid+=1
+                        s.reject(event)
                     else:
                         step=Example(event.observation,event.candidates,
                                      event.index if len(event.candidates)>1 else None,1.)
@@ -301,4 +325,5 @@ def run_batch(envs,tasks,model,args,pool,library):
                     pending[pool.submit(s.env.expand,event.node,event.candidates[event.index])]=(s,event)
             score(model,[r for r in continuations if not r[0].done()],args,library)
             idle=[r[0] for r in continuations]
+    if library.catalog:library.catalog.clear_active_graphs()
     return searches

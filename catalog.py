@@ -66,11 +66,18 @@ class Catalog:
     def __init__(self, path):
         self.db = sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True)
         self.metadata = dict(self.db.execute("SELECT key,value FROM metadata"))
+        self.active_graphs = {}
+
+    def clear_active_graphs(self):
+        self.active_graphs.clear()
 
     def close(self):
+        self.clear_active_graphs()
         self.db.close()
 
     def graph(self, name, include_value=False):
+        key=(name,include_value)
+        if key in self.active_graphs:return self.active_graphs[key]
         row = self.db.execute("SELECT type_id,value_id FROM declarations WHERE name=?",
                               (name,)).fetchone()
         if row is None:
@@ -94,7 +101,9 @@ class Catalog:
         for index, kind, label, children in records:
             mapping[index] = b.add(kind, label, tuple(mapping[c] for c in json.loads(children)))
         root = b.add("goal", children=tuple(mapping[i] for i in roots))
-        return b.graph((root,))
+        graph=b.graph((root,))
+        self.active_graphs[key]=graph
+        return graph
 
     def iter_retrieve(self, graph, header):
         if header != self.metadata["header"] or not graph.roots:

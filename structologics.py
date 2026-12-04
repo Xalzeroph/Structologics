@@ -66,7 +66,7 @@ def main():
     p.add_argument("--epochs",type=int,default=10)
     p.add_argument("--bootstrap-epochs",type=int,default=1,help="Generated, kernel-verified proof-program curriculum before unassisted search")
     p.add_argument("--depth",type=int,default=2)
-    p.add_argument("--family",choices=["logic","arithmetic","construction","mixed"],default="mixed")
+    p.add_argument("--family",choices=["logic","arithmetic","construction","object","refutation","mixed","research"],default="mixed")
     p.add_argument("--horizon",type=int,default=128,help="Maximum attempted expansions per task")
     p.add_argument("--seconds",type=float,default=60,help="Search deadline per task; in-flight Lean call may finish later")
     p.add_argument("--seed",type=int,default=0)
@@ -234,7 +234,10 @@ def main():
                     limit=args.count*1000
                     for _ in range(limit):
                         if len(data)>=args.count:break
-                        family=args.family if args.family!="mixed" else ("logic","arithmetic","construction")[cursor%3]
+                        families={"mixed":("logic","arithmetic","construction"),
+                                  "research":("logic","arithmetic","construction","object","refutation")}
+                        choices=families.get(args.family,(args.family,))
+                        family=choices[cursor%len(choices)]
                         task=generate(cursor,args.depth,family,args.max_arity);cursor+=1
                         if task.key not in seen and task.key not in local:
                             data.append(task);local.add(task.key)
@@ -272,10 +275,21 @@ def main():
                             batch=examples[i:i+args.train_batch]
                             with torch.autocast(device_type="cuda",dtype=torch.bfloat16,enabled=args.device.startswith("cuda") and torch.cuda.is_bf16_supported()):
                                 logits,values=model([e.observation for e in batch],[e.candidates for e in batch])
-                                target=values.new_tensor([e.solved for e in batch])
-                                loss=F.binary_cross_entropy_with_logits(values.float(),target.float())
+                                losses=[]
+                                known=[i for i,e in enumerate(batch) if e.solved is not None]
+                                if known:
+                                    target=values.new_tensor([batch[i].solved for i in known])
+                                    losses.append(F.binary_cross_entropy_with_logits(values[known].float(),target.float()))
                                 policy=[-F.log_softmax(l.float(),dim=-1)[e.target] for l,e in zip(logits,batch) if e.target is not None]
-                                if policy:loss=loss+torch.stack(policy).mean()
+                                if policy:losses.append(torch.stack(policy).mean())
+                                rejection=[]
+                                for l,e in zip(logits,batch):
+                                    if e.rejected:
+                                        bad=set(e.rejected)
+                                        remaining=[j for j in range(len(e.candidates)) if j not in bad]
+                                        rejection.append(l.float().logsumexp(0)-l[remaining].float().logsumexp(0))
+                                if rejection:losses.append(torch.stack(rejection).mean())
+                                loss=sum(losses)
                             opt.zero_grad(set_to_none=True);loss.backward()
                             torch.nn.utils.clip_grad_norm_(model.parameters(),1.);opt.step()
                             policy_updates+=1

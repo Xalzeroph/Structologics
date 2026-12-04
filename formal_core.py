@@ -113,7 +113,34 @@ elab "sl_observe" : tactic => do
     let gi := st.nodes.size
     st := {st with nodes := st.nodes.push (Json.arr #[toJson "goal",toJson (reprStr goal.name),toJson context])}
     roots := roots.push gi
-  let payload := Json.mkObj [("nodes",toJson st.nodes),("roots",toJson roots),("locals",toJson locals)]
+  -- Native constructor declarations, not a Python concept-specific grammar.
+  let goal ← getMainGoal
+  let (ctors, eliminable) ← goal.withContext do
+    let env ← getEnv
+    let target ← whnf (← goal.getType)
+    let ctors := match target.getAppFn with
+      | .const name _ =>
+        match env.find? name with
+        | some (.inductInfo info) => info.ctors
+        | _ => []
+      | _ => []
+    let mut eliminable : Array String := #[]
+    for d in ← getLCtx do
+      if !d.isImplementationDetail then
+        if let .const name _ := (← instantiateMVars d.type).getAppFn then
+          if let some (.inductInfo _) := env.find? name then
+            eliminable := eliminable.push (toString d.userName)
+    pure (ctors, eliminable)
+  for name in ctors do
+    let info ← getConstInfo name
+    let (ti, next) := (exportExpr info.type).run st
+    st := next
+    let di := st.nodes.size
+    let pi := di + 1
+    let nodes := st.nodes.push (Json.arr #[toJson "declaration",toJson (toString name),toJson #[ti]])
+    st := {st with nodes := nodes.push (Json.arr #[toJson "premise",toJson (toString name),toJson #[di]])}
+    roots := roots.push pi
+  let payload := Json.mkObj [("nodes",toJson st.nodes),("roots",toJson roots),("locals",toJson locals),("eliminable",toJson eliminable)]
   logInfo m!"SLGRAPH:{payload.compress}"
 
 -- Execute an action and project the resulting active proof state in one
@@ -141,23 +168,56 @@ elab "#sl_export " name:ident : command => do
   let payload := Json.mkObj [("nodes",toJson nodes),("roots",toJson #[root]),("locals",toJson (#[] : Array String))]
   logInfo m!"SLGRAPH:{payload.compress}"
 
--- Generalization is a conjecture constructor, not a new axiom. The caller
--- must prove the resulting proposition using the same research executor.
--- Only closed source expressions may become fresh parameters; Lean manages
--- binder substitution and the elaboration of the resulting theorem type.
-elab "sl_abstract " name:ident index:num : term => do
-  let info ← getConstInfo name.getId
+-- Generalization and proof transport share the same native substitution.
+-- A candidate is a well-typed conjecture, never an additional axiom.
+private partial def abstractOver (parts : Array Expr) (i : Nat)
+    (subst : Std.HashMap Expr Expr) (params : Array Expr)
+    (body : Expr) (isProof : Bool) : MetaM Expr := do
+  if i == parts.size then
+    let body := body.replace fun e => subst.get? e
+    let result ← if isProof then mkLambdaFVars params body else mkForallFVars params body
+    Lean.Meta.check result
+    return result
+  else
+    let part := parts[i]!
+    let typ ← inferType part
+    let typ := typ.replace fun e => subst.get? e
+    withLocalDeclD (Name.mkSimple s!"sl_parameter_{i}") typ fun x =>
+      abstractOver parts (i+1) (subst.insert part x) (params.push x) body isProof
+
+private def abstractDeclaration (name : Name) (indices : Array Nat)
+    (isProof : Bool) : MetaM Expr := do
+  let info ← getConstInfo name
   let (_, st) := (exportExpr info.type).run {}
-  let some i := index.raw.isNatLit?
-    | throwError "expected a native expression index"
-  let some (part, _) := st.seen.toList.find? (fun p => p.2 == i)
-    | throwError "unknown native expression index"
-  if part.hasLooseBVars || part.hasFVar || part.hasMVar then
-    throwError "abstraction requires a closed expression"
-  let typ ← inferType part
-  withLocalDeclD `sl_parameter typ fun x => do
-    let body := info.type.replace fun e => if e == part then some x else none
-    mkForallFVars #[x] body
+  let byIndex := st.seen.toList.foldl
+    (fun (m : Std.HashMap Nat Expr) p => m.insert p.2 p.1) {}
+  let mut parts : Array Expr := #[]
+  for i in indices do
+    let some part := byIndex.get? i
+      | throwError "unknown native expression index"
+    if part.hasLooseBVars || part.hasFVar || part.hasMVar then
+      throwError "abstraction requires a closed expression"
+    parts := parts.push part
+  let body ← if isProof then
+      match info.value? (allowOpaque := true) with
+      | some value => pure value
+      | none => throwError "source has no proof or definition body"
+    else pure info.type
+  abstractOver parts 0 {} #[] body isProof
+
+elab "sl_abstract " name:ident index:num rest:num* : term => do
+  let indices ← (#[index] ++ rest).mapM fun n =>
+    match n.raw.isNatLit? with
+    | some i => pure i
+    | none => throwError "expected a native expression index"
+  abstractDeclaration name.getId indices false
+
+elab "sl_lift " name:ident index:num rest:num* : term => do
+  let indices ← (#[index] ++ rest).mapM fun n =>
+    match n.raw.isNatLit? with
+    | some i => pure i
+    | none => throwError "expected a native expression index"
+  abstractDeclaration name.getId indices true
 
 end Structologics
 """
