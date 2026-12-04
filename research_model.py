@@ -6,7 +6,7 @@ import random
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.nn.utils.rnn import pad_sequence
+from itertools import groupby
 
 
 def feature(value, buckets):
@@ -16,27 +16,44 @@ def feature(value, buckets):
 
 
 class CognitiveBlock(nn.Module):
+    """One shared object/relationship transition; explicit edges stay sparse."""
     def __init__(self, width, heads):
         super().__init__()
         self.heads = heads
         self.head_dim = width // heads
         self.norm = nn.RMSNorm(width)
         self.qkv = nn.Linear(width, 3*width, bias=False)
-        self.relation = nn.Linear(width, 2*width, bias=False)
+        self.endpoints = nn.Linear(width, 2*width, bias=False)
+        self.edge_norm = nn.RMSNorm(width)
+        self.edge_gate = nn.Parameter(torch.zeros(width))
+        self.edge_key = nn.Parameter(torch.ones(width))
+        self.edge_value = nn.Parameter(torch.ones(width))
         self.out = nn.Linear(width, width, bias=False)
+        self.count_projection = nn.Linear(1, width, bias=False)
         self.global_norm = nn.RMSNorm(width)
         self.global_attention = nn.MultiheadAttention(width, heads, batch_first=True)
         self.ffnorm = nn.RMSNorm(width)
         self.up = nn.Linear(width, 8*width, bias=False)
         self.down = nn.Linear(4*width, width, bias=False)
+        self.anchor_gate = nn.Parameter(torch.zeros(width))
+        self.object_gate = nn.Parameter(torch.zeros(width))
 
-    def forward(self, h, src, dst, relations, packed_index, padding):
+    def forward(self, h, z, anchor, role_anchor, src, dst, degree, packed_index, padding):
         n, width = h.shape
+        # The exact graph is an immutable anchor, not an overwritten latent.
+        previous = h
+        hn = self.norm(h)
         if src.numel():
-            q, k, v = self.qkv(self.norm(h)).reshape(n, 3, self.heads,
-                                                        self.head_dim).unbind(1)
-            rk, rv = self.relation(relations).reshape(-1, 2, self.heads,
-                                                     self.head_dim).unbind(1)
+            left, right = self.endpoints(hn).chunk(2, dim=-1)
+            # Distinct edge states are updated from their ordered endpoints
+            # and previous state. No dense all-pair or triangle tensor.
+            proposal = F.silu(left[src] + right[dst] + role_anchor + self.edge_norm(z))
+            z = torch.lerp(z, proposal, self.edge_gate.sigmoid().to(z.dtype))
+            q, k, v = self.qkv(hn).reshape(n, 3, self.heads,
+                                           self.head_dim).unbind(1)
+            normalized = self.edge_norm(z)
+            rk = (normalized*self.edge_key).reshape(-1,self.heads,self.head_dim)
+            rv = (normalized*self.edge_value).reshape_as(rk)
             score = ((q[dst]*(k[src]+rk)).sum(-1).float()
                      / math.sqrt(self.head_dim))
             destinations = dst[:, None].expand_as(score)
@@ -44,26 +61,26 @@ class CognitiveBlock(nn.Module):
             maxima.scatter_reduce_(0, destinations, score.detach(),
                                    reduce="amax", include_self=True)
             weight = (score - maxima[dst]).exp()
-            total = score.new_zeros((n, self.heads)).scatter_add_(0, destinations,
-                                                                 weight)
+            total = score.new_zeros((n, self.heads)).scatter_add_(0, destinations, weight)
             weight = (weight / total[dst]).to(v.dtype)
             messages = (v[src]+rv)*weight.unsqueeze(-1)
             agg = messages.new_zeros((n, self.heads, self.head_dim))
             agg = agg.index_add(0, dst, messages).reshape(n, width)
-            h = h + self.out(agg)
-        # Every active object can attend to every other active object of the
-        # same research state. Graph locality is not a cognitive restriction.
-        shape = (*padding.shape, width)
+            # Degree is independent of softmax normalization, preserving
+            # multiplicity information even for identical incoming messages.
+            h = h + self.out(agg) + self.count_projection(degree.to(h.dtype))
         x = self.global_norm(h)
         packed = x.new_zeros(padding.numel(), width).index_copy(
-            0, packed_index, x).reshape(shape)
+            0, packed_index, x).reshape(*padding.shape, width)
         read = self.global_attention(packed, packed, packed,
                                      key_padding_mask=padding,
                                      need_weights=False)[0]
         h = h + read.reshape(-1, width).index_select(0, packed_index)
         gate, value = self.up(self.ffnorm(h)).chunk(2, dim=-1)
-        return h + self.down(F.silu(gate)*value)
-
+        proposal = h + self.down(F.silu(gate)*value)
+        # Learned per-channel residual update and access to immutable input.
+        h = torch.lerp(anchor, proposal, self.anchor_gate.sigmoid().to(h.dtype))
+        return torch.lerp(previous, h, self.object_gate.sigmoid().to(h.dtype)), z
 
 class Policy(nn.Module):
     def __init__(self, width, recurrence, heads, buckets):
@@ -90,8 +107,9 @@ class Policy(nn.Module):
             offset = len(kinds)
             local_index, fvars, signatures = {}, {}, {}
             edges = [(i, j, child) for i, node in enumerate(graph.nodes)
-                     for j, child in enumerate(node.children)]
-            selected = random.choice(edges) if completion and edges else None
+                     for j, child in enumerate(node.children)] if completion else []
+            sample = random.sample(edges, random.randint(1, math.isqrt(len(edges)))) if edges else ()
+            selected = set(sample)
             for i, node in enumerate(graph.nodes):
                 kind, label = node.kind, node.label
                 if kind == "local":
@@ -110,7 +128,7 @@ class Policy(nn.Module):
                 else:
                     labels.append(code("label:"+label) if label else 0)
                 for j, child in enumerate(node.children):
-                    if (i, j, child) != selected:
+                    if (i, j, child) not in selected:
                         edge(offset+child, offset+i, "arg:"+str(j))
             for i, node in enumerate(graph.nodes):
                 if node.kind == "fvar":
@@ -161,8 +179,7 @@ class Policy(nn.Module):
                             edge(offset+typ, j, "candidate_type")
             choices.append(ids)
             sizes.append(len(kinds)-offset)
-            if selected:
-                i, j, child = selected
+            for i, j, child in sample:
                 masked.append((offset+i, code("in:arg:"+str(j)),
                                offset, len(graph.nodes), child))
         device = self.embedding.weight.device
@@ -176,10 +193,12 @@ class Policy(nn.Module):
     def forward(self, states, candidates, completion=False, recurrence=None):
         kinds, labels, src, dst, roles, roots, choices, masked, indices, padding = (
             self.pack(states, candidates, completion))
-        h = self.embedding(kinds)+self.embedding(labels)
-        relations = self.embedding(roles)
+        anchor = self.embedding(kinds)+self.embedding(labels)
+        role_anchor = self.embedding(roles)
+        degree = torch.bincount(dst,minlength=anchor.shape[0]).float().log1p().unsqueeze(-1)
+        h,z = anchor,role_anchor
         for _ in range(self.recurrence if recurrence is None else recurrence):
-            h = self.block(h, src, dst, relations, indices, padding)
+            h,z = self.block(h,z,anchor,role_anchor,src,dst,degree,indices,padding)
         h = self.final_norm(h)
         q, k = self.query(h[roots]), self.key(h)
         logits = [(k[a]*q[i]).sum(-1)/math.sqrt(self.width)
@@ -191,9 +210,16 @@ class Policy(nn.Module):
             ix = torch.tensor([x[0] for x in masked], device=h.device)
             role = torch.tensor([x[1] for x in masked], device=h.device)
             query = self.query(h[ix]+self.embedding(role))
-            scores = [(k[o:o+n]*query[i]).sum(-1)/math.sqrt(self.width)
-                      for i, (_, _, o, n, _) in enumerate(masked)]
+            # All holes from the same graph share the candidate key matrix.
+            # Use a matrix product rather than repeated per-hole broadcasts.
+            cursor=0
+            width=max(x[3] for x in masked)
+            groups=[]
+            for (o,n), group in groupby(masked,key=lambda x:(x[2],x[3])):
+                count=sum(1 for _ in group)
+                scores=query[cursor:cursor+count] @ k[o:o+n].T / math.sqrt(self.width)
+                groups.append(F.pad(scores,(0,width-n),value=-torch.inf))
+                cursor+=count
             target = torch.tensor([x[4] for x in masked], device=h.device)
-            return logits, value, pad_sequence(scores, batch_first=True,
-                                                padding_value=-torch.inf), target
+            return logits, value, torch.cat(groups,dim=0), target
         return logits, value

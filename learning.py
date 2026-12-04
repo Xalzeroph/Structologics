@@ -102,13 +102,14 @@ def pretrain(model, opt, args, arch, checkpoint):
     updates = previous.get("structure_updates", 0)
     examples = previous.get("synthetic_examples", 0)
     construction_examples = previous.get("construction_examples", 0)
+    masked_edges = previous.get("masked_edges", 0)
     offset = previous.get("synthetic_cursor", 0)
     # Held-out streams remain disjoint from nonnegative training sample IDs.
     def report(epoch, elapsed, train_loss=None, train_accuracy=None, construction_accuracy=None):
         row = dict(epoch=epoch, phase="synthetic_structure", seconds=elapsed,
                    train_loss=train_loss, train_accuracy=train_accuracy,
                    structure_updates=updates, synthetic_examples=examples,
-                   construction_examples=construction_examples,
+                   construction_examples=construction_examples, masked_edges=masked_edges,
                    train_construction_accuracy=construction_accuracy,
                    choice_heldout=measure_choices(model, args, -(1 << 58), args.depth, args.max_arity),
                    choice_deeper=measure_choices(model, args, -(1 << 59), args.depth*2, args.max_arity+1),
@@ -145,17 +146,18 @@ def pretrain(model, opt, args, arch, checkpoint):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
             opt.step()
             updates += 1
-            examples += count
+            examples += n
+            masked_edges += count
             construction_examples += decision_count
             construction_correct += decision_correct.item()
             loss_sum += loss.item()*count
             correct += matches.item()
             total += count
         evidence = report(epoch, time.perf_counter()-start, loss_sum/total, correct/total,
-                          construction_correct/total)
+                          construction_correct/(args.count))
         training = {**previous, "stage": "synthetic_structure",
                     "structure_updates": updates, "synthetic_examples": examples,
-                    "construction_examples": construction_examples,
+                    "construction_examples": construction_examples, "masked_edges": masked_edges,
                     "synthetic_cursor": offset+(epoch+1)*args.count,
                     "evidence": evidence}
         torch.save(dict(arch=arch, model=model.state_dict(), optimizer=opt.state_dict(),

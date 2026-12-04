@@ -7,8 +7,8 @@ Structure-native mathematical research intelligence: autonomous structural cogni
 ## Implementation
 
 - Native Lean expression/context projection and an object-theory judgment calculus; shared expression DAG and syntactic abstraction.
-- A randomly initialized RSLN with relation-aware attention, global active-state interaction, typed function telescopes, dynamic construction pointers, and shared recursive reasoning.
-- Autonomous synthetic structure completion and typed construction learning, using a finite generated hypergraph with exact minimum-height teacher targets and multi-answer supervision. These are not Lean proofs.
+- A randomly initialized v0.5 RSLN with jointly recurrent object and relation states, explicit incidence counts, anchored gated updates, global active-state interaction, typed telescopes and dynamic construction pointers.
+- Autonomous multi-edge structural completion and typed construction learning, using a finite generated hypergraph with exact minimum-height teacher targets and multi-answer supervision. These are not Lean proofs.
 - Whole-proof-state search, cumulative path probabilities, expert iteration, verified closed lemmas and structure-aware premise retrieval. The native catalog exporter reuses the Lean expression serializer, imports declaration types and definitional content, and indexes a shared DAG on disk.
 - A formal research interface and certificate-source export; SafeTensors packaging, loading, independent evaluation and explicit Hugging Face publication.
 
@@ -103,3 +103,9 @@ Local checkpoint: runs/pretrain-v04-typed/model.pt. Export: runs/export-v04-type
 ## External benchmarks
 
 Use the official structologics-benchmark CLI with pinned immutable dataset revision and split; evaluate using the matching Lean/Mathlib environment. Candidate benchmarks include MINIMO, miniF2F, ProofNetSharp, LeanDojo novel premises and ProverBench. Preserve original denominators and coverage. Public benchmarks are evaluation only in the autonomous track. No formal benchmark proof scores have been verified in the current Windows environment.
+
+## v0.5 object–relationship cognition (2026-12-04)
+
+Fresh 2,492,417-parameter model, 8192 structural and 8192 construction samples, 50258 masked relations, 172 updates. CUDA smoke and real synthetic/Lean training completed. Independent seed-43 derivations 497/512 (97.07%) vs previous 476/512; nontrivial 414/429. Generated Lean evaluation 12/12, zero teacher steps/errors; abstraction 4/12, invalid action rate 82.77% (regression). Full public benchmark, open structure generation and adaptive halting remain incomplete. See DESIGN.md for the handbook source scope, mechanism equations, complexity and limitations. The available handbook snapshot was indexed in full, not semantically reviewed line by line in its entirety.
+
+New checkpoints: runs/pretrain-v05-relations/model.pt and runs/formal-v05/model.pt. The prior v0.4 weights are historical, not architecture-compatible.
