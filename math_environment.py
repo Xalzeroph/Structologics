@@ -99,7 +99,8 @@ class Lemma:
 
 class Library:
     """Persistent proof library with native SQLite FTS5 premise ranking."""
-    def __init__(self,path=None):
+    def __init__(self,path=None,catalog=None):
+        self.catalog=catalog
         self.entries={}
         self.patterns={}
         self.index=sqlite3.connect(":memory:")
@@ -108,6 +109,9 @@ class Library:
             for line in Path(path).read_text(encoding="utf8").splitlines():
                 x=json.loads(line)
                 self.insert(Lemma(Task(**x["task"]),tuple(x["proof"]),Graph.from_wire(x["graph"])),discover=False)
+    def close(self):
+        self.index.close()
+        if self.catalog:self.catalog.close()
     def insert(self,lemma,discover=True):
         key=lemma.task.key
         if key not in self.entries:
@@ -224,14 +228,27 @@ class Environment:
             raise RuntimeError(str(response))
         s=response.sorries[0]
         return self.observe(s.proof_state,(s.goal,),())
-    def observe(self,handle,goals,path):
-        response=self.run(ProofStep(tactic="sl_observe",proof_state=handle))
-        if errors(response):raise RuntimeError(str(response))
+    def export_declaration(self,name):
+        # The caller supplies a trusted, fully qualified Lean declaration name.
+        # Keep projection separate from proof-state transitions; no new theorem
+        # or premise is created by this operation.
+        response=self.run(Command(cmd="#sl_export "+name,env=self.base))
+        if errors(response):
+            raise RuntimeError(str(response))
+        return self.graph_from_response(response)
+
+    @staticmethod
+    def graph_from_response(response):
         for msg in response.messages:
             if "SLGRAPH:" in msg.data:
                 payload=msg.data.split("SLGRAPH:",1)[1]
-                return State(handle,tuple(goals),Graph.from_wire(json.loads(payload)),path)
+                return Graph.from_wire(json.loads(payload))
         raise RuntimeError("Lean did not return a native expression graph")
+
+    def observe(self,handle,goals,path):
+        response=self.run(ProofStep(tactic="sl_observe",proof_state=handle))
+        if errors(response):raise RuntimeError(str(response))
+        return State(handle,tuple(goals),self.graph_from_response(response),path)
     def expand(self,state,action):
         response=self.run(ProofStep(tactic=action,proof_state=state.handle))
         if errors(response) or getattr(response,"proof_state",None) is None or response.proof_status.startswith("Error"):

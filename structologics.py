@@ -33,7 +33,7 @@ def summary(rows,elapsed):
 
 def main():
     p=argparse.ArgumentParser(prog="structologics")
-    p.add_argument("command",choices=["smoke","train","eval","research"])
+    p.add_argument("command",choices=["smoke","pretrain","structure-eval","catalog","train","eval","research","export","publish"])
     p.add_argument("--device",default="cuda")
     p.add_argument("--component",choices=["all","lean","network"],default="all",help="Select smoke-test component")
     p.add_argument("--lean-version",default="v4.19.0")
@@ -43,7 +43,7 @@ def main():
     p.add_argument("--width",type=int,default=128)
     p.add_argument("--heads",type=int,default=4)
     p.add_argument("--buckets",type=int,default=16384)
-    p.add_argument("--recurrence",type=int,default=2)
+    p.add_argument("--recurrence",type=int,help="Shared reasoning steps; defaults to checkpoint value or 2")
     p.add_argument("--workers",type=int,default=4)
     p.add_argument("--count",type=int,default=32)
     p.add_argument("--epochs",type=int,default=10)
@@ -58,21 +58,44 @@ def main():
     p.add_argument("--policy",choices=["neural","uniform"],default="neural")
     p.add_argument("--tasks",type=Path)
     p.add_argument("--statement",help="Formal Lean proposition for research")
-    p.add_argument("--header",type=Path,help="Trusted Lean imports and theory context for --statement")
+    p.add_argument("--header",type=Path,help="Trusted Lean imports and theory context for research or catalog")
+    p.add_argument("--catalog",type=Path,help="Native declaration catalog database")
     p.add_argument("--checkpoint",type=Path)
     p.add_argument("--library",type=Path)
     p.add_argument("--premises",type=int,default=32,help="Number of retrieved library candidates per search state")
     p.add_argument("--no-library",action="store_true")
     p.add_argument("--output",type=Path,default=Path("runs/default"))
     p.add_argument("--train-batch",type=int,default=64)
+    p.add_argument("--validation-count",type=int,default=128)
+    p.add_argument("--max-arity",type=int,default=2)
+    p.add_argument("--model-dir",type=Path,help="Exported SafeTensors model directory")
+    p.add_argument("--repo",help="Hugging Face namespace/model repository")
+    p.add_argument("--public",action="store_true",help="Explicitly publish publicly")
     args=p.parse_args()
+    args.cache=args.cache.resolve()
+    (args.cache/"tmp").mkdir(parents=True,exist_ok=True)
+    os.environ["TEMP"]=os.environ["TMP"]=str(args.cache/"tmp")
+    os.environ.setdefault("HF_HOME",str(args.cache/"hf"))
+    if args.command in ("export","publish"):
+        if not args.checkpoint:p.error("export and publish require --checkpoint")
+        if args.command=="publish" and not args.repo:p.error("publish requires --repo")
+        from model_artifact import export_checkpoint,publish
+        metadata=export_checkpoint(args.checkpoint,args.output)
+        print(json.dumps(metadata),flush=True)
+        if args.command=="publish":
+            print(json.dumps(publish(args.output,args.repo,args.public)),flush=True)
+        return
+    if args.checkpoint and args.model_dir:p.error("use --checkpoint or --model-dir, not both")
+    if args.command=="pretrain" and min(args.epochs,args.count,args.depth,args.max_arity,args.validation_count)<1:
+        p.error("pretraining requires positive counts, depth and arity")
     if args.command=="train" and (args.tasks or args.policy!="neural"):p.error("train uses autonomous tasks and neural policy")
     if args.command=="research" and bool(args.statement)==bool(args.tasks):p.error("research requires exactly one of --statement or --tasks")
-    if args.command!="research" and (args.statement or args.header):p.error("--statement and --header belong to research")
-    if args.header and not args.statement:p.error("--header requires --statement")
-    if args.buckets<2 or args.width<1 or args.heads<1 or args.width%args.heads or args.recurrence<1:p.error("invalid network dimensions")
+    if args.statement and args.command!="research":p.error("--statement belongs to research")
+    if args.header and args.command not in ("research","catalog"):p.error("--header belongs to research or catalog")
+    if args.command=="research" and args.header and not args.statement:p.error("--header requires --statement")
+    if args.buckets<2 or args.width<1 or args.heads<1 or args.width%args.heads or (args.recurrence is not None and args.recurrence<1):p.error("invalid network dimensions")
     if args.workers<1 or args.count<1 or args.horizon<1 or args.train_batch<1 or args.seconds<=0 or args.premises<0:p.error("positive budgets required")
-    if args.command!="smoke" or args.component!="network":
+    if args.command in ("catalog","train","eval","research") or (args.command=="smoke" and args.component!="network"):
         from math_environment import Task,Library,Environment,generate
         from lean_interact import LeanREPLConfig,LocalProject
         import shutil
@@ -91,6 +114,15 @@ def main():
             config=LeanREPLConfig(project=LocalProject(directory=args.lean_project.resolve(),lake_path=lake,auto_build=False),lake_path=lake,cache_dir=args.cache/"repl")
         else:
             config=LeanREPLConfig(lean_version=args.lean_version,lake_path=lake,cache_dir=args.cache/"repl")
+        if args.command=="catalog":
+            from catalog import export_catalog
+            header=args.header.read_text(encoding="utf8") if args.header else ""
+            env=Environment(config,args.lean_timeout)
+            try:
+                print(json.dumps(export_catalog(env,header,toolchain,args.output)),flush=True)
+            finally:
+                env.close()
+            return
         if args.command=="smoke":
             env=Environment(config,args.lean_timeout)
             try:
@@ -106,7 +138,6 @@ def main():
     from torch.nn import functional as F
     from research_model import Policy
     from structural_core import sample_graph
-    from search import run_batch
     if args.device=="cuda" and not torch.cuda.is_available():
         p.error("CUDA requested but unavailable; use --device cpu explicitly for diagnostics")
     torch.manual_seed(args.seed)
@@ -114,13 +145,38 @@ def main():
     if args.device.startswith("cuda"):
         torch.set_float32_matmul_precision("high")
     checkpoint=torch.load(args.checkpoint,map_location="cpu",weights_only=True) if args.checkpoint else None
-    arch=checkpoint["arch"] if checkpoint else dict(width=args.width,recurrence=args.recurrence,heads=args.heads,buckets=args.buckets)
+    exported=json.loads((args.model_dir/"config.json").read_text(encoding="utf8")) if args.model_dir else None
+    arch=checkpoint["arch"] if checkpoint else (exported["arch"] if exported else dict(width=args.width,recurrence=2,heads=args.heads,buckets=args.buckets))
+    arch=dict(arch)
+    if args.recurrence is not None:arch["recurrence"]=args.recurrence
     model=Policy(**arch).to(args.device)
     opt=torch.optim.AdamW(model.parameters(),lr=args.lr)
     seen=set(checkpoint["seen"]) if checkpoint else set()
     if checkpoint:
         model.load_state_dict(checkpoint["model"])
-        if args.command=="train":opt.load_state_dict(checkpoint["optimizer"])
+        if args.command in ("train","pretrain"):
+            opt.load_state_dict(checkpoint["optimizer"])
+            for group in opt.param_groups:group["lr"]=args.lr
+    if args.model_dir:
+        from safetensors.torch import load_file
+        model.load_state_dict(load_file(str(args.model_dir/"model.safetensors")))
+    if args.command=="pretrain":
+        from learning import pretrain
+        pretrain(model,opt,args,arch,checkpoint)
+        return
+    if args.command=="structure-eval":
+        if not (args.checkpoint or args.model_dir):p.error("structure-eval requires model weights")
+        from learning import measure,measure_choices
+        seed=-(1<<62)+(args.seed<<32)
+        result=dict(phase="independent_synthetic_evaluation",seed=args.seed,
+                    structure=measure(model,args,seed,args.depth,args.max_arity),
+                    construction=measure_choices(model,args,seed-args.validation_count,
+                                                 args.depth,args.max_arity),
+                    arch=arch)
+        args.output.mkdir(parents=True,exist_ok=True)
+        append(args.output/"metrics.jsonl",[result])
+        print(json.dumps(result),flush=True)
+        return
     if args.command=="smoke":
         logits,v=model([sample_graph()],[["assumption","intro h"]])
         _,_,prediction,target=model([sample_graph()],[[]],completion=True)
@@ -132,10 +188,20 @@ def main():
         return
     args.output.mkdir(parents=True,exist_ok=True)
     if (args.output/"metrics.jsonl").exists():p.error("choose a fresh run directory")
-    lib=Library(args.library)
+    from search import run_batch
+    from learning import structure_batch
+    from catalog import Catalog
+    lib=Library(args.library,Catalog(args.catalog) if args.catalog else None)
+    if lib.catalog and lib.catalog.metadata["toolchain"]!=toolchain:
+        lib.close()
+        p.error("catalog must use the same Lean toolchain")
     seen.update(lib.entries)
-    if args.command in ("eval","research") and not args.checkpoint and args.policy=="neural":p.error("eval and research require a checkpoint for neural policy")
+    if args.command in ("eval","research") and not (args.checkpoint or args.model_dir) and args.policy=="neural":p.error("eval and research require model weights for neural policy")
     (args.output/"config.json").write_text(json.dumps({**vars(args),"arch":arch,"torch":torch.__version__,"cuda":torch.version.cuda,"gpu":torch.cuda.get_device_name(args.device) if args.device.startswith("cuda") else None},default=str,indent=2),encoding="utf8")
+    training=dict((checkpoint or {}).get("training", (exported or {}).get("training", {})))
+    structure_updates=training.get("structure_updates",0)
+    policy_updates=training.get("policy_updates",0)
+    formal_proofs=training.get("formal_proofs",0)
     envs=[]
     try:
         envs=[Environment(config,args.lean_timeout) for _ in range(args.workers)]
@@ -180,10 +246,11 @@ def main():
                         random.shuffle(observed)
                         for i in range(0,len(observed),args.train_batch):
                             batch=observed[i:i+args.train_batch]
-                            _,_,prediction,target=model([g for g,c in batch],[c for g,c in batch],completion=True)
-                            if prediction is None:continue
-                            loss=F.cross_entropy(prediction.float(),target)
+                            result=structure_batch(model,[g for g,c in batch],[c for g,c in batch])
+                            if result is None:continue
+                            loss,_,_=result
                             opt.zero_grad(set_to_none=True);loss.backward();opt.step()
+                            structure_updates+=1
                         examples=[e for s in searches for e in s.examples]
                         random.shuffle(examples)
                         for i in range(0,len(examples),args.train_batch):
@@ -196,7 +263,9 @@ def main():
                                 if policy:loss=loss+torch.stack(policy).mean()
                             opt.zero_grad(set_to_none=True);loss.backward()
                             torch.nn.utils.clip_grad_norm_(model.parameters(),1.);opt.step()
+                            policy_updates+=1
                         for s in searches:
+                            formal_proofs+=int(s.proof is not None)
                             seen.add(s.task.key)
                             if s.proof and not args.no_library:lib.add(s.task,s.proof,s.root.graph)
                 metric=summary(rows,time.perf_counter()-start)
@@ -205,8 +274,13 @@ def main():
                 print(json.dumps(metric),flush=True)
                 if args.command=="train":
                     lib.save(args.output/"library.jsonl")
-                    torch.save(dict(arch=arch,model=model.state_dict(),optimizer=opt.state_dict(),seen=sorted(seen)),args.output/"model.pt")
+                    training.update(stage="formal_search" if policy_updates else training.get("stage","untrained"),
+                                    structure_updates=structure_updates,policy_updates=policy_updates,
+                                    formal_proofs=formal_proofs,formal_evidence=metric)
+                    torch.save(dict(arch=arch,model=model.state_dict(),optimizer=opt.state_dict(),
+                                    seen=sorted(seen),training=training),args.output/"model.pt")
     finally:
         for e in envs:e.close()
+        lib.close()
 
 if __name__=="__main__":main()

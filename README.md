@@ -1,21 +1,22 @@
 # Structologics
 
-Structure-native mathematical research intelligence: autonomous structural cognition, open object logics, mathematical discovery, reusable constructions and formal communication with humans. The design begins with the thought experiment of intelligence evolved to perceive mathematical structures rather than imitate human notation.
+Structure-native mathematical research intelligence: autonomous structural cognition, open object logics, mathematical discovery, reusable constructions and formal communication with humans.
 
-[DESIGN.md](DESIGN.md) is the single architecture and experimental contract. Capability, generalization and research quality precede resource minimization.
+[DESIGN.md](DESIGN.md) is the authoritative architecture and experimental contract. Capability, generalization and research quality precede resource minimization.
 
-## Current implementation
+## Implementation
 
-- Lean-native expression/context projection and a generic object-theory judgment calculus in formal_core.py; immutable graph structures and syntactic abstraction in structural_core.py.
-- One randomly initialized recurrent RSLN with relation attention, full active-state attention, structural edge completion, dynamic action pointers and bounded-search value prediction.
-- Whole-proof-state construction search, stable cumulative path probabilities, shared search traces, generated constructive tasks, expert iteration, structure self-supervision and reusable verified closed lemmas.
-- The official research command accepts formal human problems through the same executor as training/evaluation, with Lean proof-source export on success.
+- Native Lean expression/context projection and an object-theory judgment calculus; shared expression DAG and syntactic abstraction.
+- A randomly initialized RSLN with relation-aware attention, global active-state interaction, typed function telescopes, dynamic construction pointers, and shared recursive reasoning.
+- Autonomous synthetic structure completion and typed construction learning, using a finite generated hypergraph with exact minimum-height teacher targets and multi-answer supervision. These are not Lean proofs.
+- Whole-proof-state search, cumulative path probabilities, expert iteration, verified closed lemmas and structure-aware premise retrieval. The native catalog exporter reuses the Lean expression serializer, imports declaration types and definitional content, and indexes a shared DAG on disk.
+- A formal research interface and certificate-source export; SafeTensors packaging, loading, independent evaluation and explicit Hugging Face publication.
 
-These are implemented interfaces and prototype algorithms, not a claim of completed general mathematical intelligence. Native Lean exporter and end-to-end proof/learning have not yet passed the installed-toolchain acceptance gate. Full Mathlib import, certified generalized abstraction, countermodel and theory discovery, long-horizon research learning and natural-language exchange are specified in DESIGN.md and remain incomplete. The current candidate space is not universal program synthesis.
+The native Lean paths await toolchain installation and end-to-end acceptance. Generalized certified abstraction, countermodels, open-ended theory discovery, long-horizon research and natural-language exchange remain incomplete.
 
-## Installation (Windows)
+## Windows installation
 
-Use a Python 3.12 virtual environment, official CUDA PyTorch and Lean's elan launcher. Keep project dependencies, downloads and temporary files off the system disk. From the repository root:
+Use Python 3.12, native CUDA PyTorch and Lean's official elan launcher. Keep all caches and temporary files on the project drive. From the repository root:
 
 ```powershell
 py -3.12 -m venv .venv
@@ -24,36 +25,59 @@ $env:TEMP = (Resolve-Path .cache/tmp).Path
 $env:TMP = $env:TEMP
 $env:PIP_CACHE_DIR = "$PWD/.cache/pip"
 $env:ELAN_HOME = "$PWD/.cache/elan"
+$env:HF_HOME = "$PWD/.cache/hf"
 .\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu126
 .\.venv\Scripts\python.exe -m pip install -e .
 .\.venv\Scripts\structologics.exe --help
 ```
 
-Use the existing project-local virtual environment on Windows. The CLI delegates Lean toolchain and REPL management to upstream LeanInteract; use a matching built Lean project for Mathlib tasks. No Docker. Model architecture changed in v0.3; initialize a fresh checkpoint and library rather than loading obsolete v0.2 representations.
-
 ## Official CLI
 
 ```powershell
 .\.venv\Scripts\structologics.exe smoke --component network --device cuda
-.\.venv\Scripts\structologics.exe smoke --component lean
-.\.venv\Scripts\structologics.exe train --device cuda --family mixed --output runs/train-v03
-.\.venv\Scripts\structologics.exe eval --checkpoint runs/train-v03/model.pt --library runs/train-v03/library.jsonl --family mixed --depth 3 --output runs/eval-v03
-.\.venv\Scripts\structologics.exe research --statement "forall P : Prop, P -> P" --policy uniform --output runs/research-identity
-.\.venv\Scripts\structologics.exe research --tasks problems.jsonl --checkpoint runs/train-v03/model.pt --library runs/train-v03/library.jsonl --lean-project PATH_TO_BUILT_PROJECT --output runs/research
+.\.venv\Scripts\structologics.exe pretrain --device cuda --count 2048 --epochs 4 --depth 12 --max-arity 3 --recurrence 6 --train-batch 48 --output runs/pretrain
+.\.venv\Scripts\structologics.exe export --checkpoint runs/pretrain/model.pt --output runs/export
+.\.venv\Scripts\structologics.exe structure-eval --model-dir runs/export --seed 29 --depth 32 --max-arity 5 --validation-count 512 --train-batch 32 --output runs/structure-eval
 ```
 
-Research accepts a Lean statement or a JSONL task list, not unrestricted natural-language problem descriptions. A trusted header may be supplied with --header for a single statement. A successful research result writes a Lean source file to discoveries/ under the run directory; unknown results retain the original task and search evidence. The uniform baseline shares the executor and uses equal conditional action probabilities; it is not random sampling. Match resources, architecture and dataset conditions when measuring transfer.
-
-## Evaluation and evidence
-
-External benchmark import uses Hugging Face Datasets with pinned revision and split. See the design for the full protocol.
+Synthetic pretraining is a curriculum in finite typed structures, not a substitute for native Lean proof learning.
 
 ```powershell
-.\.venv\Scripts\structologics-benchmark.exe --help
-.\.venv\Scripts\structologics-benchmark.exe --dataset brando/minif2f-lean4 --revision COMMIT_SHA --split test --output runs/minif2f.jsonl
-.\.venv\Scripts\structologics.exe eval --tasks runs/minif2f.jsonl --lean-project PATH_TO_BUILT_PROJECT --checkpoint runs/train-v03/model.pt --output runs/minif2f
+.\.venv\Scripts\structologics.exe smoke --component lean
+.\.venv\Scripts\structologics.exe catalog --header mathlib-imports.lean --lean-project PATH_TO_BUILT_PROJECT --lean-timeout 3600 --output runs/mathlib-catalog
+.\.venv\Scripts\structologics.exe train --device cuda --checkpoint runs/pretrain/model.pt --family mixed --output runs/formal-train
+.\.venv\Scripts\structologics.exe eval --checkpoint runs/formal-train/model.pt --library runs/formal-train/library.jsonl --family mixed --depth 3 --output runs/formal-eval
+.\.venv\Scripts\structologics.exe research --statement "forall P : Prop, P -> P" --policy uniform --output runs/research-identity
 ```
 
-Candidate benchmarks: MINIMO, miniF2F Lean4, ProofNetSharp, LeanDojo novel premises, ProverBench. Preserve full upstream denominators, compatible toolchains and coverage. Public benchmarks are evaluation only in the autonomous track.
+For external problems, use --tasks with a JSONL file or --statement and --header for one Lean proposition. Pass --catalog and the matching --lean-project for imported premises; catalog retrieval requires the same toolchain and theory header. A certified research result writes Lean source to discoveries/. A timeout is unknown, not false.
 
-Windows RTX 4060 Laptop, CUDA PyTorch 2.14.1+cu126: v0.3 RSLN smoke completed policy forward, structural edge completion, backward and AdamW step, with 2,491,521 parameters at width 128, four heads, two shared iterations. This is graph-network component evidence only. Lean v4.19.0 toolchain installation was still in progress, so real Lean graph export, mathematical training and proof score are not yet verified.
+## Model Hub
+
+The export contains model.safetensors, config.json and README.md. Optimizer state stays in the local checkpoint. Exported weights can be loaded by --model-dir.
+
+```powershell
+$env:HF_HOME = "$PWD/.cache/hf"
+.\.venv\Scripts\hf.exe auth login
+.\.venv\Scripts\structologics.exe publish --checkpoint runs/pretrain/model.pt --output runs/export --repo NAMESPACE/MODEL
+```
+
+Publication uses standard Hugging Face credentials, defaults to a private model repository, and uploads only the three model artifacts. Never commit or share a token. Public release requires explicit --public. The current Windows account had no active HF login, so the initial publication attempt did not create a repository.
+
+## Verified v0.4.0 evidence
+
+Windows RTX 4060 Laptop, PyTorch 2.14.1+cu126. RSLN 2,491,521 parameters, width 128, four heads, six shared recursive iterations. Across the staged curriculum: 26,112 structural examples, 24,576 synthetic construction examples, 476 optimizer updates. The final stage used 8,192 examples of each objective in four epochs.
+
+| Evaluation | Edge completion | Optimal construction choice | Uniform choice |
+|---|---:|---:|---:|
+| Validation, depth 12, arity 3 (256 each) | 60.94% | 93.75% | 27.96% |
+| Deeper validation, depth 24, arity 4 (256 each) | 49.61% | 86.33% | 22.00% |
+| Independent exported-weight evaluation, seed 29, depth 32, arity 5 (512 each) | 52.54% | 81.25% | 17.83% |
+
+The preceding shallow-recurrence joint model remained near uniform construction choice. Typed domain/codomain incidence, name-independent symbol representation and deeper shared recurrence resolved that observed bottleneck on the generated tasks. This is a joint intervention, not an isolated ablation. The final training stage took 46.37 s of training-loop time, excluding initialization, evaluation and checkpoint I/O; maximum reported peak GPU allocation was 910,689,792 bytes.
+
+Local checkpoint: runs/pretrain-v04-typed/model.pt. Export: runs/export-v04-typed/. Weight SHA-256: bd7bbbab3a5d8f895ed8038255239b0591513dad1359415edf8b97e147b7d6a8. These are synthetic curriculum metrics, not formal theorem-proving success or research-mathematics performance.
+
+## External benchmarks
+
+Use the official structologics-benchmark CLI with pinned immutable dataset revision and split; evaluate using the matching Lean/Mathlib environment. Candidate benchmarks include MINIMO, miniF2F, ProofNetSharp, LeanDojo novel premises and ProverBench. Preserve original denominators and coverage. Public benchmarks are evaluation only in the autonomous track. No formal benchmark proof scores have been verified in the current Windows environment.

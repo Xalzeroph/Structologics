@@ -88,7 +88,7 @@ class Policy(nn.Module):
 
         for graph, aa in zip(graphs, candidates):
             offset = len(kinds)
-            local_index, fvars = {}, {}
+            local_index, fvars, signatures = {}, {}, {}
             edges = [(i, j, child) for i, node in enumerate(graph.nodes)
                      for j, child in enumerate(node.children)]
             selected = random.choice(edges) if completion and edges else None
@@ -103,7 +103,7 @@ class Policy(nn.Module):
                 kinds.append(code("kind:"+kind))
                 # Local names and ephemeral proof/metavariable IDs are
                 # routing metadata, not learned features.
-                if kind in ("local", "fvar", "mvar", "goal", "premise"):
+                if kind in ("local", "fvar", "mvar", "goal", "premise", "const"):
                     labels.append(0)
                 elif kind in ("lam", "forall", "let"):
                     labels.append(code("label:"+label.rsplit(":", 1)[-1]))
@@ -116,6 +116,23 @@ class Policy(nn.Module):
                 if node.kind == "fvar":
                     for j in fvars.get(node.label, ()):
                         edge(offset+i, offset+j, "binding")
+            # Expose function telescopes as typed incidence relations. These are
+            # syntactic projections of the native type, never assumed proofs.
+            # Do not reconstruct a masked edge through a derived shortcut.
+            if not completion:
+                for i, node in enumerate(graph.nodes):
+                    if node.kind == "local":
+                        typ = node.children[0]
+                    elif node.kind == "premise" and node.children:
+                        typ = graph.nodes[node.children[0]].children[0]
+                    else:
+                        continue
+                    domains, output = graph.telescope(typ)
+                    signatures[i] = (typ, domains, output)
+                    for j, domain in enumerate(domains):
+                        edge(offset+domain, offset+i, "domain:"+str(j))
+                    edge(offset+output, offset+i,
+                         "codomain" if domains else "provided_type")
             root = len(kinds)
             roots.append(root)
             kinds.append(code("kind:research_root"))
@@ -134,6 +151,14 @@ class Policy(nn.Module):
                 edge(root, j, "candidate")
                 for i in operands:
                     edge(offset+i, j, "operand")
+                    if i in signatures:
+                        typ, domains, output = signatures[i]
+                        if op == "apply":
+                            for k, domain in enumerate(domains):
+                                edge(offset+domain, j, "candidate_domain:"+str(k))
+                            edge(offset+output, j, "candidate_codomain")
+                        else:
+                            edge(offset+typ, j, "candidate_type")
             choices.append(ids)
             sizes.append(len(kinds)-offset)
             if selected:

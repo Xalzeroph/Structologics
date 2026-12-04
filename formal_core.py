@@ -18,6 +18,42 @@ structure ObjectTheory (J : Type u) where
 def ObjectTheory.Provable {J : Type u} (T : ObjectTheory J) (j : J) : Prop :=
   Derives T.rule j
 
+-- A translation preserves each primitive inference. Preservation of
+-- arbitrary finite derivations follows by induction, not by neural score.
+structure TheoryMorphism {J : Type u} {K : Type v}
+    (T : ObjectTheory J) (U : ObjectTheory K) where
+  map : J → K
+  preserves : ∀ ps j, T.rule ps j → U.rule (ps.map map) (map j)
+
+theorem TheoryMorphism.transport {J : Type u} {K : Type v}
+    {T : ObjectTheory J} {U : ObjectTheory K}
+    (F : TheoryMorphism T U) {j : J} (d : T.Provable j) :
+    U.Provable (F.map j) := by
+  unfold ObjectTheory.Provable at d ⊢
+  induction d with
+  | step ps conclusion hr hd ih =>
+    apply Derives.step (ps.map F.map) (F.map conclusion) (F.preserves ps conclusion hr)
+    intro k hk
+    obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hk
+    exact ih p hp
+
+-- A semantic model must preserve every primitive rule. A countermodel
+-- is useful only relative to that explicit soundness obligation.
+structure TheoryModel {J : Type u} (T : ObjectTheory J) where
+  holds : J → Prop
+  sound : ∀ ps j, T.rule ps j → (∀ p, p ∈ ps → holds p) → holds j
+
+theorem TheoryModel.soundness {J : Type u} {T : ObjectTheory J}
+    (M : TheoryModel T) {j : J} (d : T.Provable j) : M.holds j := by
+  unfold ObjectTheory.Provable at d
+  induction d with
+  | step ps conclusion hr hd ih =>
+    exact M.sound ps conclusion hr ih
+
+theorem TheoryModel.refutation {J : Type u} {T : ObjectTheory J}
+    (M : TheoryModel T) {j : J} (h : ¬ M.holds j) : ¬ T.Provable j :=
+  fun d => h (M.soundness d)
+
 structure ExportState where
   seen : Std.HashMap Expr Nat := {}
   nodes : Array Json := #[]
@@ -79,6 +115,57 @@ elab "sl_observe" : tactic => do
     roots := roots.push gi
   let payload := Json.mkObj [("nodes",toJson st.nodes),("roots",toJson roots),("locals",toJson locals)]
   logInfo m!"SLGRAPH:{payload.compress}"
+
+-- Read only requested declarations using Lean's environment authority.
+-- The graph represents the type and optionally the body; no global library scan.
+elab "#sl_export " name:ident : command => do
+  let env ← getEnv
+  let some info := env.find? name.getId
+    | throwError "unknown declaration {name.getId}"
+  let (ti, st) := (exportExpr info.type).run {}
+  let mut state := st
+  let mut children := #[ti]
+  if let some value := info.value? (allowOpaque := true) then
+    let (vi, next) := (exportExpr value).run state
+    state := next
+    children := children.push vi
+  let root := state.nodes.size
+  let nodes := state.nodes.push (Json.arr #[toJson "declaration",toJson (toString info.name),toJson children])
+  let payload := Json.mkObj [("nodes",toJson nodes),("roots",toJson #[root]),("locals",toJson (#[] : Array String))]
+  logInfo m!"SLGRAPH:{payload.compress}"
+
+end Structologics
+"""
+
+
+# Reuse exportExpr and its interning state; no separate expression serializer.
+CATALOG_CORE = r"""
+open Lean Elab Command
+namespace Structologics
+
+elab "#sl_catalog " path:str : command => do
+  let env ← getEnv
+  let handle ← liftIO <| IO.FS.Handle.mk (System.FilePath.mk path.getString) .write
+  let mut st : ExportState := {}
+  for (name, info) in env.constants.toList do
+    let start := st.nodes.size
+    let (typ, next) := (exportExpr info.type).run st
+    st := next
+    let mut value : Option Nat := none
+    -- Import definitional content, not human theorem proof trajectories.
+    if let .defnInfo d := info then
+      let (i, next) := (exportExpr d.value).run st
+      st := next
+      value := some i
+    let payload := Json.mkObj [
+      ("name", toJson (toString name)),
+      ("type", toJson typ),
+      ("value", toJson value),
+      ("start", toJson start),
+      ("nodes", Json.arr (st.nodes.extract start st.nodes.size))]
+    liftIO <| handle.putStrLn payload.compress
+  liftIO handle.flush
+  logInfo m!"SL_CATALOG_COMPLETE:{st.nodes.size}"
 
 end Structologics
 """

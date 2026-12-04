@@ -1,0 +1,128 @@
+"""Disk-backed index of native Lean declaration DAGs.
+
+The catalog is a retrieval index, not a theorem checker or second environment.
+Declaration names are routing keys; the neural model receives their structures.
+"""
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import sqlite3
+
+from structural_core import Builder
+
+
+@dataclass(frozen=True, slots=True)
+class Premise:
+    name: str
+    graph: object
+
+
+def create_catalog(native, database, header, toolchain):
+    # Native export is append-only and children precede parents globally.
+    # Construct the index in one pass, without copying all declaration graphs.
+    heads = []
+    count = 0
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE nodes(id INTEGER PRIMARY KEY, kind TEXT, label TEXT, children TEXT);
+            CREATE TABLE declarations(name TEXT PRIMARY KEY, type_id INTEGER,
+                                      value_id INTEGER, head TEXT);
+            CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
+        """)
+        with Path(native).open(encoding="utf8") as stream:
+            for line in stream:
+                row = json.loads(line)
+                records = []
+                for i, (kind, label, children) in enumerate(row["nodes"], row["start"]):
+                    if kind == "const":
+                        head = label.split(":", 1)[0]
+                    elif kind == "app":
+                        head = heads[children[0]]
+                    elif kind == "forall":
+                        head = heads[children[1]]
+                    else:
+                        head = kind
+                    heads.append(head)
+                    records.append((i, kind, label, json.dumps(children, separators=(",", ":"))))
+                db.executemany("INSERT INTO nodes VALUES (?,?,?,?)", records)
+                db.execute("INSERT INTO declarations VALUES (?,?,?,?)",
+                           (row["name"], row["type"], row["value"], heads[row["type"]]))
+                count += 1
+        db.execute("CREATE INDEX declaration_head ON declarations(head,type_id)")
+        db.executemany("INSERT INTO metadata VALUES (?,?)",
+                       (("header", header), ("toolchain", toolchain),
+                        ("declarations", str(count)), ("nodes", str(len(heads)))))
+    return {"declarations": count, "nodes": len(heads), "toolchain": toolchain}
+
+
+class Catalog:
+    def __init__(self, path):
+        self.db = sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True)
+        self.metadata = dict(self.db.execute("SELECT key,value FROM metadata"))
+
+    def close(self):
+        self.db.close()
+
+    def graph(self, name, include_value=False):
+        row = self.db.execute("SELECT type_id,value_id FROM declarations WHERE name=?",
+                              (name,)).fetchone()
+        if row is None:
+            raise KeyError(name)
+        roots = [row[0]]
+        if include_value and row[1] is not None:
+            roots.append(row[1])
+        # SQL performs DAG closure and deduplicates shared descendants.
+        records = self.db.execute("""
+            WITH RECURSIVE reach(id) AS (
+                SELECT value FROM json_each(?)
+                UNION
+                SELECT edge.value FROM reach
+                JOIN nodes ON nodes.id=reach.id, json_each(nodes.children) AS edge
+            )
+            SELECT nodes.id,kind,label,children FROM nodes JOIN reach ON nodes.id=reach.id
+            ORDER BY nodes.id
+        """, (json.dumps(roots),))
+        b = Builder()
+        mapping = {}
+        for index, kind, label, children in records:
+            mapping[index] = b.add(kind, label, tuple(mapping[c] for c in json.loads(children)))
+        root = b.add("goal", children=tuple(mapping[i] for i in roots))
+        return b.graph((root,))
+
+    def retrieve(self, graph, header, limit):
+        if not limit or header != self.metadata["header"] or not graph.roots:
+            return ()
+        target = graph.nodes[graph.roots[0]].children[0]
+        _, target = graph.telescope(target)
+        while graph.nodes[target].kind == "app":
+            target = graph.nodes[target].children[0]
+        node = graph.nodes[target]
+        head = node.label.split(":", 1)[0] if node.kind == "const" else node.kind
+        names = self.db.execute(
+            "SELECT name FROM declarations WHERE head=? ORDER BY type_id LIMIT ?",
+            (head, limit)).fetchall()
+        return tuple(Premise(name, self.graph(name)) for name, in names)
+
+
+def export_catalog(environment, header, toolchain, output):
+    from lean_interact import Command
+    from formal_core import LEAN_CORE, CATALOG_CORE
+    from math_environment import errors
+
+    output.mkdir(parents=True, exist_ok=True)
+    native, database = output/"catalog.native.jsonl", output/"catalog.sqlite"
+    if database.exists() or native.exists():
+        raise ValueError("choose a fresh catalog output directory")
+    base = environment.run(Command(cmd="import Lean\n"+header+"\n"+LEAN_CORE+"\n"+CATALOG_CORE))
+    if errors(base):
+        raise RuntimeError(str(base))
+    cmd = "#sl_catalog "+json.dumps(native.resolve().as_posix(), ensure_ascii=False)
+    response = environment.run(Command(cmd="set_option maxHeartbeats 0 in\n"+cmd,
+                                       env=base.env))
+    if errors(response):
+        raise RuntimeError(str(response))
+    if not any("SL_CATALOG_COMPLETE:" in m.data for m in response.messages):
+        raise RuntimeError("native declaration export did not complete")
+    result = create_catalog(native, database, header, toolchain)
+    native.unlink()
+    return {**result, "catalog": str(database)}
