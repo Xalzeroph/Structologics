@@ -1,5 +1,5 @@
 """Effective Lean environment. All search branches are whole proof states."""
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass,asdict
 from hashlib import sha256
 from itertools import islice
@@ -203,7 +203,8 @@ class Library:
 def actions(state,lemmas=()):
     """Use known structural rules directly; learn only unresolved choices."""
     graph=state.graph
-    names=list(dict.fromkeys(n for n in graph.locals if n.isidentifier()))
+    name_counts=Counter(n for n in graph.locals if n.isidentifier())
+    names=list(name_counts)
     goal=graph.nodes[graph.roots[0]]
     target_id=goal.children[0]
     target=graph.nodes[target_id]
@@ -212,9 +213,9 @@ def actions(state,lemmas=()):
     for local_id in goal.children[1:]:
         local=graph.nodes[local_id]
         name=local.label.split(":",1)[0]
-        if len(graph.roots)==1 and local.kind=="local" and local.children[0]==target_id and name in names:
+        if local.kind=="local" and local.children[0]==target_id and name_counts[name]==1:
             return ("exact "+name,)
-    if len(graph.roots)==1 and target.kind=="forall":return ("intro "+fresh,)
+    if target.kind=="forall":return ("intro "+fresh,)
     def head(i):
         arguments=[]
         while graph.nodes[i].kind=="app":
@@ -223,9 +224,8 @@ def actions(state,lemmas=()):
         n=graph.nodes[i]
         return n.label.split(":",1)[0] if n.kind=="const" else "",list(reversed(arguments))
     symbol,args=head(target_id)
-    if len(graph.roots)==1:
-        if symbol=="And":return ("constructor",)
-        if symbol=="Eq" and len(args)>=2 and args[-1]==args[-2]:return ("rfl",)
+    if symbol=="And":return ("constructor",)
+    if symbol=="Eq" and len(args)>=2 and args[-1]==args[-2]:return ("rfl",)
     result=["assumption","rfl","intro "+fresh,"constructor","decide","contradiction","simp",
             "exact default","infer_instance","solve_by_elim"]
     if symbol=="Or":result.extend(("left","right"))
@@ -313,12 +313,12 @@ class Environment:
         if errors(response):raise RuntimeError(str(response))
         return State(handle,tuple(goals),self.graph_from_response(response),path)
     def expand(self,state,action):
-        response=self.run(ProofStep(tactic=action,proof_state=state.handle),allow_tactic_failure=True)
+        response=self.run(ProofStep(tactic="sl_step "+action,proof_state=state.handle),allow_tactic_failure=True)
         if errors(response) or getattr(response,"proof_state",None) is None or response.proof_status.startswith("Error"):
             return None,False
         path=state.path+(action,)
         if response.goals:
-            return self.observe(response.proof_state,tuple(response.goals),path),False
+            return State(response.proof_state,tuple(response.goals),self.graph_from_response(response),path),False
         child=State(response.proof_state,(),Graph((),()),path)
         proof="\n  ".join(child.path)
         verified=self.run(Command(cmd=self.task.prefix("research_verified")+" := by\n  "+proof,env=self.base))

@@ -116,6 +116,13 @@ elab "sl_observe" : tactic => do
   let payload := Json.mkObj [("nodes",toJson st.nodes),("roots",toJson roots),("locals",toJson locals)]
   logInfo m!"SLGRAPH:{payload.compress}"
 
+-- Execute an action and project the resulting active proof state in one
+-- native REPL request. The replay certificate retains the original tactic.
+elab "sl_step " action:tactic : tactic => do
+  evalTactic action
+  if !(← getGoals).isEmpty then
+    evalTactic (← `(tactic| sl_observe))
+
 -- Read only requested declarations using Lean's environment authority.
 -- The graph represents the type and optionally the body; no global library scan.
 elab "#sl_export " name:ident : command => do

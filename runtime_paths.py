@@ -12,7 +12,7 @@ def configure_cache(root):
         "HF_XET_CACHE":"hf/xet","TORCH_HOME":"torch",
         "TORCHINDUCTOR_CACHE_DIR":"torchinductor","TRITON_CACHE_DIR":"triton",
         "CUDA_CACHE_PATH":"cuda","PIP_CACHE_DIR":"pip","UV_CACHE_DIR":"uv",
-        "XDG_CACHE_HOME":"xdg"
+        "XDG_CACHE_HOME":"xdg","MATHLIB_CACHE_DIR":"xdg/mathlib"
     }
     for key,relative in paths.items():
         directory=root/relative

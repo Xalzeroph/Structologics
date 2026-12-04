@@ -55,21 +55,31 @@ The initial library persists verified closed lemmas in JSONL and ranks eligible 
 
 The implemented discovery loop anti-unifies existing structures, selects closed differing subexpressions using linear scope analysis, and elaborates parameterized conjectures through native Lean expression replacement and dependent binder construction. Invalid typed conjectures are rejected separately; only kernel-certified discoveries enter the reusable library. General dependent and higher-order abstraction and downstream utility learning remain research targets. A candidate abstraction h can reduce description length L(K)+L(D|K) and future compute. Compression is a proposal heuristic; generalized problem-solving ability is the ultimate value. Avoid all-pairs comparisons, quadratic materialization of proof fragments, or unconditional storage of superficial variants.
 
-## 7. RSLN: one multi-scale recurrent model
+## 7. RSLN: one multi-scale object/relationship recurrent model
 
-RSLN receives the native graph, an active goal root and dynamically enumerated construction candidates. Each node receives a learned feature of its structural kind and applicable opaque label; role-coded edges preserve direction and ordered positions. Local-name routing does not become a vocabulary of human mathematics. The architecture is randomly initialized, not an LLM adapted to Lean.
+RSLN receives the native graph, an active goal root and dynamically enumerated construction candidates. Each object has a continuous state H and each directed incidence has a continuous state Z. The immutable exact graph is the semantic authority. The initial object and relation embeddings H0,Z0 contain structural kinds, applicable attributes, ordered argument roles and binding identities; human display labels are routing metadata, not a theorem vocabulary.
 
-One shared cognitive block comprises:
+The v0.5 shared cognitive transition is defined as follows. For an edge e=(i,j,r) oriented from sender i to recipient j:
 
-- pre-RMS normalization and multi-head relation-aware sparse attention: score(i,j,r)=q_i dot (k_j+R_k(r))/sqrt(d_h), normalized over edges into i; aggregate weighted v_j+R_v(r);
-- full active-state attention via native PyTorch multi-head attention, allowing relationships beyond currently explicit graph edges;
-- RMSNorm and SwiGLU feed-forward residual update.
+- Hn=RMSNorm(H); compute sender and recipient projections once per node, and Q,K,V once per node.
+- U_e=SiLU(W_s Hn_i+W_t Hn_j+Z0_e+RMSNorm(Z_e)); Z'_e=(1-g_e)Z_e+g_e U_e. Here g_e is a shared learned channelwise sigmoid gate, not a per-edge parameter.
+- Let R_e=RMSNorm(Z'_e). Form head-wise key and value offsets by channelwise learned scaling of R_e. Sparse attention scores q_j dot (k_i+R_e^K)/sqrt(d_h), normalized over incoming incidences, and accumulates weighted (v_i+R_e^V).
+- Add a learned projection of log(1+in_degree) to the receiver update so normalized attention does not erase the total incidence count. This does not make arbitrary graph encodings injective. The explicit graph retains ordered arguments, parallel roles and exact identity.
+- Full active-state attention through native PyTorch MHA provides nonlocal interactions; RMSNorm and SwiGLU produce the proposed object state.
+- With learned channel gates g_a,g_h, form H'=(1-g_h)H+g_h[(1-g_a)H0+g_a H_proposed]. The initial structure remains available at each recursion. No global contraction or convergence theorem is asserted.
 
-Syntactic function telescopes supply explicit ordered domain and codomain incidence for declarations and construction candidates, reducing dependency propagation distance. During masked-edge completion these shortcuts are omitted to avoid leaking the target. Recurrence H_(k+1)=F_theta(H_k,G) shares all block parameters. Candidate pointers use contextualized candidate and goal-root representations. A separate scalar head predicts bounded search success, not truth. The same query/key heads predict a randomly masked ordered structural edge by selecting its missing endpoint among the graph nodes. Targets are exact graph identities, not a fixed human theorem vocabulary. Relation roles and opaque label features are hashed into configurable learned features; hashes are not formal canonicalization.
+Syntactic telescopes supply domain/codomain incidence for declaration and candidate nodes. These derived shortcuts are excluded in masked-edge learning to avoid direct reconstruction leakage. Candidate pointers and masked relation endpoint pointers share Q/K readout parameters. For E0 original directed child incidences, the current corruption samples m uniformly from 1 through floor(sqrt(E0)), then chooses m distinct incidences uniformly. This is a provisional configurable-in-design curriculum heuristic, not a theoretical optimum. Multiple holes are scored together, grouped by graph using matrix multiplication on shared keys. Training counts source graphs and masked incidences separately. Cross entropy averages over actual masked incidences. These predictions point to existing nodes; they are not yet arbitrary graph creation.
 
-The model allows any configured width, number of heads and recurrence count consistent with resources. The forward API and official CLI can request another recurrence depth without changing parameter count; learned adaptive halting and resource-aware active-graph expansion are not yet implemented. Global active attention deliberately preserves nonlocal discovery capacity. It must not be advertised as end-to-end linear complexity.
+The same transition is repeated r times, sharing all parameters. Current recurrence is externally configurable; gates are learned channelwise, not input-dependent halting. Z persists through a single recurrent forward call, not through separate proof search steps. The current v0.5 parameter count is 2,492,417 at width 128, heads 4, feature buckets 16,384.
 
-For N active nodes, E explicit edges, width d, r shared iterations, sparse attention is O(E d + N d^2) and global attention is O(N^2 d + N d^2) per graph per iteration; padding can increase batched cost. Total includes projection and search/environment costs. Parameter count does not scale with r. Use native CUDA matrix and scatter operations, SDPA where available, mixed precision, dynamic microbatches and cache immutable structure. Do not assume a smaller asymptotic term implies a measured end-to-end acceleration.
+For N active nodes, E directed incidences and d hidden width, one shared transition costs O(N d^2+E d+N^2 d) arithmetic per graph. Endpoint projection before edge gather avoids a dense O(E d^2) relation projection. Sparse edge state adds O(E d) activation storage; full attention remains quadratic in active object count. Hole scoring costs O(m N d), with shared-key matrix products and O(m N) logits, rather than materializing a separate [m,N,d] product tensor. Padding increases batched cost. Parameter count does not depend on r. Any future exact incremental recomputation must respect the global attention dependencies; do not cache stale contextual states. SDPA may reduce memory traffic but not the dense arithmetic.
+
+### 7.1 Next unified construction interface
+
+The selected architectural direction is one typed structural transducer, not multiple competing cognitive models. A state comprises exact theory/context, persistent structure space, active graph, object and relation latent states, typed holes, search frontier and remaining resources. Its output is a partial structure construction and research decision. A construction grammar uses expression constructors (reference, application, binder, abstraction, declaration and explicit hole), not a fixed vocabulary of mathematical concepts. Factor the probability of a finite construction through its constructor and recursively bound operands; references are dynamic pointers into the active structure. Independent holes may be decoded together only when scope and metavariable dependencies allow it. Lean supplies elaboration and kernel semantics; a neural candidate is never a mathematical truth. Existing tactics are executable tools, not the final action domain.
+
+Subgraph corruption, constructor/operand supervision and certified transport under alpha-renaming, definitional equality and proved theory morphisms are the next training extensions. Transport preserves only the judgments justified by the morphism. Latent prediction with a separated target encoder is auxiliary to exact discrete generation; it must not identify non-equivalent expressions or substitute for certificates. Adaptive computation uses an explicit internal continuation/construct decision and resource-conditioned learning. Cross-step state reuse must be branch-local and keyed by exact graph identity; proof search forks cannot share mutable cognition indiscriminately. Do not imply that the present v0.5 implements these extensions.
+
 
 ## 8. Search
 
@@ -83,7 +93,7 @@ For arbitrary programs, fair scheduling with positive support and finite certifi
 
 Use mathematics itself as dense learning supervision. A native synthetic curriculum generates anonymous many-sorted terms and finite typed construction hypergraphs; no human theorem names or trajectories are used. Given initial types, rule inputs and rule output, an agenda computes the minimum construction height. When several rules attain the same minimum, supervise the probability mass of the entire optimal action set: L_choice = logsumexp(all logits) - logsumexp(optimal logits). The agenda is a teacher for this generated finite fragment, not a second proof checker. Structural edge completion and construction selection share one network and optimizer, and their mean losses are jointly optimized. Train seeds are disjoint from validation and independent evaluation streams. Construction supervision improves a strategy, not semantic validity; formal proof search requires Lean. The same model learns structural completion from all observed valid states and successful construction decisions from self-generated certified search. Do not require massive human proof traces or natural language pretraining. Generated witness paths are a distinct bootstrap phase, verified by the same kernel. Future curriculum should sample proof graphs and subconstructs on demand rather than duplicating every subproof. Failed searches can provide valid observed structures; they do not create false theorem labels.
 
-Policy learning is expert iteration: negative log softmax on successful path choices. Value learning is binary cross entropy for bounded search success, not a proof of theoremhood. Unsolved attempts provide a root-level value target, not a negative label for unexplored descendants. Structural completion is cross entropy over the missing ordered edge's dynamic node-pointer candidates. All share RSLN parameters, with native AdamW updates. This is a search-distillation prototype; long-horizon research value, certified hindsight goal relabeling and causal abstraction credit are specified future learning mechanisms, not implemented policy-gradient RL.
+Policy learning is expert iteration: negative log softmax on successful path choices. Value learning is binary cross entropy for bounded search success, not a proof of theoremhood. Unsolved attempts provide a root-level value target, not a negative label for unexplored descendants. Structural completion is cross entropy over multiple missing ordered incidences' dynamic node-pointer candidates. All share RSLN parameters, with native AdamW updates. This is a search-distillation prototype; long-horizon research value, certified hindsight goal relabeling and causal abstraction credit are specified future learning mechanisms, not implemented policy-gradient RL.
 
 Define A_x(q,b)=Pr_x(certified solution to query q within resource b). Generalized competence is A over independently generated queries, unseen structures and theories, and genuine external research problems. A fixed computable reference generator can provide independent broad learning pressure; it is not a completely unbiased universal measure or the only ultimate objective. Human goals legitimately influence research priority without specifying a human thought trajectory. Research actions may spend substantial computation to develop new methods which raise future A. Optimize capability/generalization under resources; minimize redundant cost at a comparable capability, not competence itself. No theorem guarantees monotonic neural improvement, full mathematical understanding, or a solution to an arbitrary open problem.
 
@@ -128,3 +138,74 @@ equivalence. The SQLite native index avoids a global pairwise comparison and
 the declaration graph is materialized only on demand. The connection is
 explicitly closed after the import transaction; Windows database handles must
 not leak beyond their owner.
+
+## Exact execution refinement and observed evidence
+
+The native Lean action wrapper now performs the requested tactic and projects
+the remaining active Expr graph in one REPL call. The proof certificate still
+records the original tactic; it is replayed in the clean formal context.
+The exact local assumption, forall introduction, conjunction introduction and
+syntactic reflexivity reductions apply to the focused goal of a whole proof
+state, including states with multiple outstanding goals. A direct local
+reference is selected only when its displayed name is unambiguous. This
+removes the previous unnecessary fallback to broad action generation after
+subgoal decomposition.
+
+The official CLI smoke passed using Lean 4.19.0. A uniform-policy diagnostic
+with depth 4, arity 2, seed 0, four workers, 128 resource steps and no learned
+library solved 12/12 generated tasks in 4.32 seconds, with 0 environment
+errors and 33.15% invalid actions. It is not a matched v0.4 neural comparison.
+Mathlib's own download cache is placed under the project cache root as well.
+
+## Handbook-based architectural review, 2026-12-04
+
+Source snapshot: Neural_Network_Research_Handbook(6).md, 2,957,408 bytes, 22,422 lines, SHA-256 626eb34c924f1c50c1819962f373177f2beabd9ac9f0bdbace5e483d0f2fac74. The available library version is dated November 27. The later scheduled-task artifact could not be retrieved. All lines were programmatically indexed; the top-level architecture-family introductions, component-axis index and selected relevant records were read semantically. This is not a claim of full line-by-line semantic review of every paper record.
+
+The handbook is organized into chapter 1 (lines 26–744), overall model families (745–14391), component research (14392–21209), evaluation (21210–22215), and system design (22216–22422). The family-level mapping below records the design implications, not a completed paper-by-paper review or independent reproduction.
+
+| Family (source opening line) | Transfer to Structologics |
+|---|---|
+| G1 (777) feedforward/vision | Residual and channelwise transformations, not spatial convolution assumptions. |
+| G2 (1516) structured readout | Variable-size structure generation; exact identities instead of arbitrary assignment. |
+| G3 (2201) sequence | Shared recurrent computation and autoregressive constructor factorization; no human text token backbone. |
+| G4 (3417) generation/SSL | Masked structure completion and auxiliary latent prediction; discrete type semantics stay exact. |
+| G5 (3880) graph/set | Object/edge states, ordered typed incidence, multiplicity, graph-local and global interaction. |
+| G6 (4262) multimodal/time series | Human exchange as separate projections, not a replacement for formal structure. |
+| G7 (4879) RL | Search improvement, replay, goal relabeling, resource-conditioned value and long-horizon credit. |
+| G8 (8217) special architectures | Equivariant set computation, relation composition, adaptation and retention. |
+| A1 (8434) explicit dynamics | Use known Lean transition instead of learning a duplicate checker. |
+| A2 (9093) latent dynamics | Persistent latent research state, with formal observations as anchors. |
+| A3 (9958) value sufficient | Search targets and reanalysis; evaluate real solver success, not latent fit alone. |
+| A4 (10800) JEPA | Auxiliary prediction of unknown mathematical representations, with anti-collapse and exact discrete targets. |
+| A5 (11226) AR interaction | Constructor dependency order and exact prefix context, not lossy visual codec. |
+| A6 (11699) diffusion/flow | Iterative completion inspiration; no continuous diffusion as formal expression authority. |
+| A7 (12017) action-conditioned | Separate proposed construction, execution and actual resulting structure. |
+| A8 (12502) geometry | Representation changes with justified equivariance; no arbitrary spatial coordinate assumptions. |
+| A9 (13016) graph/physics | Typed relation dynamics and known-rule/learned-choice separation. |
+| A10 (14086) symbolic/program | Typed executable program generation, counterexample-guided revision. |
+| A11 (14249) persistence/adaptation | Distinct internal/research/knowledge update clocks and branch-local state. |
+
+Key source records: G147/PNA lines 4109–4116; Graphormer/GraphGPS 4221–4230; GraphMAE 4232–4240; Set Transformer 8226–8231; AlphaFold2 8261–8270; graph-network edge update C14.message and 17319–17336; recurrent adjoint C04.recurrent 15180–15199; C07.residual 16654–16670; attention execution 16278–16308; I-JEPA 10846–10874; MaskGIT 3727–3735; TTT/Titans/MIRAS 3341–3369; HER 7045–7053; AlphaZero/MuZero 10619–10631; WorldCoder 14182–14215; C20 persistence/time-scale 15687–15720; C10.value-statistic 19482–19501; C22 activation memory 21163–21177; design/combination boundaries 22219–22230 and 22379–22421. The handbook itself distinguishes original evidence from mathematical derivations and unverified fields. External results are not transferred as performance claims.
+
+Selected next mechanisms, in one architecture:
+1. Open typed construction decoder and shared structural generation objectives (C01/C02/C14/C17). Replace finite tactic restriction with an extensible formal grammar; retain exact executor.
+2. Structural transport and equivalence supervision (C03/C14): transport only under certified maps; keep multiplicity and binder scope.
+3. Persistent gated cognition and adaptive computation (C04/C08/C20): separate internal thought, formal action and knowledge update times; current recursion gates are not halting.
+4. Hierarchical active structure and nonlocal access (C06/C12): dynamic abstractions with exact expansion and global read; no universal fixed-size summary.
+5. Replay and certified hindsight (C18/C10): relabel actual achieved judgments under their contexts, store shared proof DAGs, reanalyse when knowledge grows; no fabricated positive labels.
+6. Cost-conditioned value (C09/C10/C16): define F(b)=Pr(C_solve<=b); use solved observations and right-censored search failures, conditioned on policy and budget. Scalar BCE currently remains.
+7. Exact execution optimization (C06/C22): batch by graph/work, blockwise matrix products, cache only unchanged exact expressions; profile compute and memory independently from task success.
+8. Optional later online fast weights (C20/C21): only branch-local learned strategy adaptation, never mathematical truth storage. Introduce when useful; avoid redundant second model.
+
+The full project goals also retain cross-logic construction, Mathlib import, human-language exchange and long-horizon autonomous mathematical discovery. None are established by the relation-state experiment.
+
+### v0.5 measured evidence
+
+Fresh random initialization (no old weight compatibility), RTX 4060 Laptop CUDA, 128 width / 4 heads / 6 recurrent iterations / 16384 feature buckets. 8192 synthetic structures, 8192 construction tasks, 50258 masked edges, 172 optimizer steps, four epochs. Final validation 248/256 (96.875%) optimal choice; deeper 233/256 (91.015625%); multi-edge completion 47.42% and 35.51%, respectively. The multi-edge metric is not directly comparable with v0.4 single-edge completion. Training-loop total 67.37 s excluding validation and IO. Maximum measured peak allocation 1,605,565,440 bytes. More edge-state memory and more supervised holes are real costs.
+
+Independent seed 43, depth 32, arity 5: 497/512 complete derivations (97.07%), 414/429 nontrivial (96.50%), optimal height 434/512 (84.77%), uniform 33/512. Previous v0.4 same task stream: 476/512, 393/429, 395/512 respectively. The training budgets and architecture interventions differ; this is not an isolated causal ablation. Synthetic evaluation cost 8.52 s for neural derivations. Multi-edge completion on separate heldout graphs 29.01% across 5812 masked incidences.
+
+Formal Lean bootstrap 12/12; abstraction 4/12 proved, six unknown, two rejected, zero environment errors. Abstraction invalid action rate 82.77%, worse than previous recorded 73.16%; candidate generator/search remains a major bottleneck. Independent generated Lean evaluation 12/12, zero teacher steps and environment errors, 108 exact steps and 10 neural states, wall 4.40 s. Previous small test 10/12. These are not public benchmark scores or model-only reasoning results. Proof generation, abstraction and search semantics remain those of the existing Lean executor.
+
+Run directories: runs/pretrain-v05-relations, runs/structure-eval-v05, runs/formal-v05, runs/formal-eval-v05. A later grouped matrix-product pointer implementation passed CUDA smoke; full formal train/evaluation was performed before that execution-only change. Architecture v0.5 requires fresh training/checkpoint; previous checkpoints remain historical experiment artifacts, not compatibility targets.
+
