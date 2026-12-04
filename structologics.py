@@ -33,7 +33,7 @@ def summary(rows,elapsed):
 
 def main():
     p=argparse.ArgumentParser(prog="structologics")
-    p.add_argument("command",choices=["smoke","train","eval"])
+    p.add_argument("command",choices=["smoke","train","eval","research"])
     p.add_argument("--device",default="cuda")
     p.add_argument("--component",choices=["all","lean","network"],default="all",help="Select smoke-test component")
     p.add_argument("--lean-version",default="v4.19.0")
@@ -42,6 +42,7 @@ def main():
     p.add_argument("--lean-project",type=Path)
     p.add_argument("--width",type=int,default=128)
     p.add_argument("--heads",type=int,default=4)
+    p.add_argument("--buckets",type=int,default=16384)
     p.add_argument("--recurrence",type=int,default=2)
     p.add_argument("--workers",type=int,default=4)
     p.add_argument("--count",type=int,default=32)
@@ -56,6 +57,8 @@ def main():
     p.add_argument("--exploration",type=float,default=.1)
     p.add_argument("--policy",choices=["neural","uniform"],default="neural")
     p.add_argument("--tasks",type=Path)
+    p.add_argument("--statement",help="Formal Lean proposition for research")
+    p.add_argument("--header",type=Path,help="Trusted Lean imports and theory context for --statement")
     p.add_argument("--checkpoint",type=Path)
     p.add_argument("--library",type=Path)
     p.add_argument("--premises",type=int,default=32,help="Number of retrieved library candidates per search state")
@@ -64,6 +67,10 @@ def main():
     p.add_argument("--train-batch",type=int,default=64)
     args=p.parse_args()
     if args.command=="train" and (args.tasks or args.policy!="neural"):p.error("train uses autonomous tasks and neural policy")
+    if args.command=="research" and bool(args.statement)==bool(args.tasks):p.error("research requires exactly one of --statement or --tasks")
+    if args.command!="research" and (args.statement or args.header):p.error("--statement and --header belong to research")
+    if args.header and not args.statement:p.error("--header requires --statement")
+    if args.buckets<2 or args.width<1 or args.heads<1 or args.width%args.heads or args.recurrence<1:p.error("invalid network dimensions")
     if args.workers<1 or args.count<1 or args.horizon<1 or args.train_batch<1 or args.seconds<=0 or args.premises<0:p.error("positive budgets required")
     if args.command!="smoke" or args.component!="network":
         from math_environment import Task,Library,Environment,generate
@@ -98,6 +105,7 @@ def main():
     import torch
     from torch.nn import functional as F
     from research_model import Policy
+    from structural_core import sample_graph
     from search import run_batch
     if args.device=="cuda" and not torch.cuda.is_available():
         p.error("CUDA requested but unavailable; use --device cpu explicitly for diagnostics")
@@ -106,7 +114,7 @@ def main():
     if args.device.startswith("cuda"):
         torch.set_float32_matmul_precision("high")
     checkpoint=torch.load(args.checkpoint,map_location="cpu",weights_only=True) if args.checkpoint else None
-    arch=checkpoint["arch"] if checkpoint else dict(width=args.width,heads=args.heads,recurrence=args.recurrence)
+    arch=checkpoint["arch"] if checkpoint else dict(width=args.width,recurrence=args.recurrence,heads=args.heads,buckets=args.buckets)
     model=Policy(**arch).to(args.device)
     opt=torch.optim.AdamW(model.parameters(),lr=args.lr)
     seen=set(checkpoint["seen"]) if checkpoint else set()
@@ -114,18 +122,19 @@ def main():
         model.load_state_dict(checkpoint["model"])
         if args.command=="train":opt.load_state_dict(checkpoint["optimizer"])
     if args.command=="smoke":
-        logits,v=model(["P : Prop\n⊢ P"],[["assumption","intro"]])
-        loss=logits[0].sum()+v.sum()
+        logits,v=model([sample_graph()],[["assumption","intro h"]])
+        _,_,prediction,target=model([sample_graph()],[[]],completion=True)
+        loss=logits[0].sum()+v.sum()+F.cross_entropy(prediction.float(),target)
         loss.backward()
         opt.step()
         if args.device.startswith("cuda"):torch.cuda.synchronize()
-        print(json.dumps({"device":str(v.device),"parameters":sum(x.numel() for x in model.parameters()),"backward":True,"optimizer_step":True,"loss_finite":bool(torch.isfinite(logits[0]).all().item()),"torch":torch.__version__}))
+        print(json.dumps({"device":str(v.device),"parameters":sum(x.numel() for x in model.parameters()),"backward":True,"optimizer_step":True,"structure_completion":True,"loss_finite":bool(torch.isfinite(logits[0]).all().item()),"torch":torch.__version__}))
         return
     args.output.mkdir(parents=True,exist_ok=True)
     if (args.output/"metrics.jsonl").exists():p.error("choose a fresh run directory")
     lib=Library(args.library)
     seen.update(lib.entries)
-    if args.command=="eval" and not args.checkpoint and args.policy=="neural":p.error("eval requires a checkpoint for neural policy")
+    if args.command in ("eval","research") and not args.checkpoint and args.policy=="neural":p.error("eval and research require a checkpoint for neural policy")
     (args.output/"config.json").write_text(json.dumps({**vars(args),"arch":arch,"torch":torch.__version__,"cuda":torch.version.cuda,"gpu":torch.cuda.get_device_name(args.device) if args.device.startswith("cuda") else None},default=str,indent=2),encoding="utf8")
     envs=[]
     try:
@@ -134,7 +143,10 @@ def main():
             cursor=args.seed if args.command=="train" else args.seed+2**40
             for epoch in range(args.epochs if args.command=="train" else 1):
                 args.teacher=args.command=="train" and epoch<args.bootstrap_epochs
-                if args.tasks:
+                if args.statement:
+                    header=args.header.read_text(encoding="utf8") if args.header else ""
+                    data=[Task(args.statement,imports=header,name="human_problem")]
+                elif args.tasks:
                     data=[Task(**json.loads(l)) for l in args.tasks.read_text(encoding="utf8").splitlines() if l.strip()]
                 else:
                     data=[]; local=set()
@@ -153,10 +165,25 @@ def main():
                     model.eval()
                     active=data[k:k+args.workers]
                     searches=run_batch(envs[:len(active)],active,model,args,pool,lib)
-                    rows.extend(s.result() for s in searches)
-                    append(args.output/"attempts.jsonl",rows[-len(searches):])
+                    results=[s.result() for s in searches]
+                    if args.command=="research":
+                        from math_environment import export_discovery
+                        for s,result in zip(searches,results):
+                            if s.proof is not None:
+                                result["certificate"]=str(export_discovery(s.task,s.proof,s.env.lemmas,args.output))
+                    rows.extend(results)
+                    append(args.output/"attempts.jsonl",results)
                     if args.command=="train":
                         model.train()
+                        # Dense self-supervision on all observed structures, even failed searches.
+                        observed=[o for s in searches for o in s.observations]
+                        random.shuffle(observed)
+                        for i in range(0,len(observed),args.train_batch):
+                            batch=observed[i:i+args.train_batch]
+                            _,_,prediction,target=model([g for g,c in batch],[c for g,c in batch],completion=True)
+                            if prediction is None:continue
+                            loss=F.cross_entropy(prediction.float(),target)
+                            opt.zero_grad(set_to_none=True);loss.backward();opt.step()
                         examples=[e for s in searches for e in s.examples]
                         random.shuffle(examples)
                         for i in range(0,len(examples),args.train_batch):
@@ -171,9 +198,9 @@ def main():
                             torch.nn.utils.clip_grad_norm_(model.parameters(),1.);opt.step()
                         for s in searches:
                             seen.add(s.task.key)
-                            if s.proof and not args.no_library:lib.add(s.task,s.proof)
+                            if s.proof and not args.no_library:lib.add(s.task,s.proof,s.root.graph)
                 metric=summary(rows,time.perf_counter()-start)
-                metric.update(epoch=epoch,phase="bootstrap" if args.teacher else "search",teacher_steps=sum(r["teacher_steps"] for r in rows),library_size=len(lib.entries),seen=len(seen),peak_cuda_bytes=torch.cuda.max_memory_allocated(args.device) if args.device.startswith("cuda") else None)
+                metric.update(epoch=epoch,phase="bootstrap" if args.teacher else "search",teacher_steps=sum(r["teacher_steps"] for r in rows),exact_steps=sum(r["exact_steps"] for r in rows),neural_states=sum(r["neural_states"] for r in rows),library_size=len(lib.entries),abstraction_candidates=len(lib.patterns),seen=len(seen),peak_cuda_bytes=torch.cuda.max_memory_allocated(args.device) if args.device.startswith("cuda") else None)
                 append(args.output/"metrics.jsonl",[metric])
                 print(json.dumps(metric),flush=True)
                 if args.command=="train":

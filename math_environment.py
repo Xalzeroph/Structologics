@@ -7,6 +7,8 @@ import re
 import sqlite3
 from pathlib import Path
 from lean_interact import Command, LeanServer, ProofStep
+from structural_core import Graph,anti_unify,pattern_signature
+from formal_core import LEAN_CORE
 
 @dataclass(frozen=True)
 class Task:
@@ -74,16 +76,18 @@ def generate(seed, depth, family="logic"):
 class State:
     handle: int
     goals: tuple[str,...]
+    graph: Graph
     path: tuple[str,...] = ()
 
     @property
     def observation(self):
-        return "\n\n".join(self.goals)
+        return self.graph
 
 @dataclass(frozen=True)
 class Lemma:
     task: Task
     proof: tuple[str,...]
+    graph: Graph
 
     @property
     def name(self):
@@ -97,23 +101,35 @@ class Library:
     """Persistent proof library with native SQLite FTS5 premise ranking."""
     def __init__(self,path=None):
         self.entries={}
+        self.patterns={}
         self.index=sqlite3.connect(":memory:")
         self.index.execute("CREATE VIRTUAL TABLE premises USING fts5(key UNINDEXED, body)")
         if path:
             for line in Path(path).read_text(encoding="utf8").splitlines():
                 x=json.loads(line)
-                self.insert(Lemma(Task(**x["task"]),tuple(x["proof"])))
-    def insert(self,lemma):
+                self.insert(Lemma(Task(**x["task"]),tuple(x["proof"]),Graph.from_wire(x["graph"])),discover=False)
+    def insert(self,lemma,discover=True):
         key=lemma.task.key
         if key not in self.entries:
+            if discover:
+                for other in self.retrieve(lemma.graph,self.entries,1):
+                    a,b=lemma.graph,other.graph
+                    if a.roots and b.roots:
+                        # Anti-unify the target expression, not the goal handle or local names.
+                        ai=a.nodes[a.roots[0]].children[0]
+                        bi=b.nodes[b.roots[0]].children[0]
+                        pattern,holes=anti_unify(a,ai,b,bi)
+                        if holes and len(pattern.nodes)>1:
+                            sig=pattern_signature(pattern)
+                            self.patterns.setdefault(sig,dict(graph=pattern.wire(),sources=[key,other.task.key],status="syntactic_candidate"))
             self.entries[key]=lemma
-            self.index.execute("INSERT INTO premises(key,body) VALUES (?,?)",(key,lemma.task.statement))
-    def add(self,task,proof):
+            self.index.execute("INSERT INTO premises(key,body) VALUES (?,?)",(key," ".join(lemma.graph.features())))
+    def add(self,task,proof,graph):
         if not task.imports and not task.declaration and task.family!="external":
-            self.insert(Lemma(task,tuple(proof)))
+            self.insert(Lemma(task,tuple(proof),graph))
     def retrieve(self,observation,available,limit):
         if not available or limit==0:return ()
-        terms=tuple(dict.fromkeys(re.findall(r"[^\W_]+",observation,re.UNICODE)))
+        terms=observation.features()
         if not terms:return ()
         query=" OR ".join('"'+t+'"' for t in terms)
         result=[]
@@ -126,22 +142,42 @@ class Library:
         from dataclasses import asdict
         with Path(path).open("w",encoding="utf8") as f:
             for x in self.entries.values():
-                f.write(json.dumps(asdict(x),ensure_ascii=False)+"\n")
+                f.write(json.dumps(dict(task=asdict(x.task),proof=x.proof,graph=x.graph.wire()),ensure_ascii=False)+"\n")
+        Path(path).with_name("abstraction_candidates.jsonl").write_text("".join(json.dumps(x,ensure_ascii=False)+"\n" for x in self.patterns.values()),encoding="utf8")
 
 def actions(state,lemmas):
-    goal=state.goals[0] if state.goals else ""
-    declarations=re.findall(r"(?m)^([^\n:⊢]+?)\s*:",goal)
-    names=list(dict.fromkeys(n for line in declarations for n in line.split() if n.isidentifier()))
+    """Use known structural rules directly; learn only unresolved choices."""
+    graph=state.graph
+    names=list(dict.fromkeys(n for n in graph.locals if n.isidentifier()))
+    goal=graph.nodes[graph.roots[0]]
+    target_id=goal.children[0]
+    target=graph.nodes[target_id]
     fresh="h"+str(len(state.path))
-    while fresh in names: fresh+="_"
-    result=[f"intro {fresh}","constructor","left","right","assumption","rfl"]
-    for n in names:
-        result.extend(f"{op} {n}" for op in ("exact","apply","cases"))
-    if "Nat" in goal or "ℕ" in goal:
-        result.extend(["simp","omega"])
+    while fresh in names:fresh+="_"
+    for local_id in goal.children[1:]:
+        local=graph.nodes[local_id]
+        name=local.label.split(":",1)[0]
+        if local.kind=="local" and local.children[0]==target_id and name in names:
+            return ("exact "+name,)
+    if target.kind=="forall":return ("intro "+fresh,)
+    def head(i):
+        arguments=[]
+        while graph.nodes[i].kind=="app":
+            i,arg=graph.nodes[i].children
+            arguments.append(arg)
+        n=graph.nodes[i]
+        return n.label.split(":",1)[0] if n.kind=="const" else "",list(reversed(arguments))
+    symbol,args=head(target_id)
+    if symbol=="And":return ("constructor",)
+    if symbol=="Eq" and len(args)>=2 and args[-1]==args[-2]:return ("rfl",)
+    result=["assumption","rfl"]
+    if symbol=="Or":result.extend(("left","right"))
+    if symbol=="Exists":result.append("constructor")
+    for n in names:result.extend(f"{op} {n}" for op in ("exact","apply","cases"))
+    if any(n.kind=="const" and n.label.split(":",1)[0]=="Nat" for n in graph.nodes):
+        result.extend(("simp","omega"))
         result.extend(f"induction {n}" for n in names)
-    for l in lemmas:
-        result.extend((f"apply {l.name}",f"exact {l.name}"))
+    for l in lemmas:result.extend((f"apply {l.name}",f"exact {l.name}"))
     return tuple(dict.fromkeys(result))
 
 def errors(response):
@@ -166,11 +202,9 @@ class Environment:
             self.server.restart()
             self.bases.clear()
         if task.imports not in self.bases:
-            base=None
-            if task.imports:
-                response=self.run(Command(cmd=task.imports))
-                if errors(response):raise RuntimeError(str(response))
-                base=response.env
+            response=self.run(Command(cmd="import Lean\n"+task.imports+"\n"+LEAN_CORE))
+            if errors(response):raise RuntimeError(str(response))
+            base=response.env
             self.bases[task.imports]=(base,{},set())
         base,accepted,processed=self.bases[task.imports]
         for lemma in lemmas:
@@ -189,14 +223,23 @@ class Environment:
         if errors(response) or len(getattr(response,"sorries",[]))!=1:
             raise RuntimeError(str(response))
         s=response.sorries[0]
-        return State(s.proof_state,(s.goal,))
+        return self.observe(s.proof_state,(s.goal,),())
+    def observe(self,handle,goals,path):
+        response=self.run(ProofStep(tactic="sl_observe",proof_state=handle))
+        if errors(response):raise RuntimeError(str(response))
+        for msg in response.messages:
+            if "SLGRAPH:" in msg.data:
+                payload=msg.data.split("SLGRAPH:",1)[1]
+                return State(handle,tuple(goals),Graph.from_wire(json.loads(payload)),path)
+        raise RuntimeError("Lean did not return a native expression graph")
     def expand(self,state,action):
         response=self.run(ProofStep(tactic=action,proof_state=state.handle))
         if errors(response) or getattr(response,"proof_state",None) is None or response.proof_status.startswith("Error"):
             return None,False
-        child=State(response.proof_state,tuple(response.goals),state.path+(action,))
-        if child.goals:
-            return child,False
+        path=state.path+(action,)
+        if response.goals:
+            return self.observe(response.proof_state,tuple(response.goals),path),False
+        child=State(response.proof_state,(),Graph((),()),path)
         proof="\n  ".join(child.path)
         verified=self.run(Command(cmd=self.task.prefix("research_verified")+" := by\n  "+proof,env=self.base))
         success=not errors(verified) and not getattr(verified,"sorries",[]) and not any("sorry" in m.data.lower() for m in getattr(verified,"messages",[]))
@@ -207,3 +250,20 @@ class Environment:
         if errors(audit) or any("sorryAx" in m.data for m in getattr(audit,"messages",[])):
             return None,False
         return child,True
+
+
+def export_discovery(task, proof, lemmas, output):
+    """Materialize the same formal context and accepted proof used for replay.
+
+    Called only after successful kernel replay and axiom audit. The explicit
+    environment is preserved, rather than guessing dependencies from tactic text.
+    """
+    directory = Path(output) / "discoveries"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / (task.key + ".lean")
+    sections = ["import Lean", task.imports, LEAN_CORE]
+    sections.extend(lemma.source for lemma in lemmas.values())
+    sections.extend((task.prefix("research_verified") + " := by\n  " +
+                     "\n  ".join(proof), "#print axioms research_verified"))
+    path.write_text("\n\n".join(sections) + "\n", encoding="utf8")
+    return path
