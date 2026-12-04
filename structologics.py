@@ -15,19 +15,35 @@ def append(path,rows):
         for row in rows: f.write(json.dumps(row,ensure_ascii=False)+"\n")
 
 def summary(rows,elapsed):
+    from collections import Counter
     n=len(rows)
-    wins=sum(r["proved"] for r in rows)
+    counts=Counter(r["status"] for r in rows)
+    reasons=Counter(r.get("stop_reason") or r["status"] for r in rows)
+    wins=sum(r["solved"] for r in rows)
     p=wins/n
     z=1.959963984540054
     den=1+z*z/n
     center=(p+z*z/(2*n))/den
     margin=z*math.sqrt(p*(1-p)/n+z*z/(4*n*n))/den
     actions=sum(r["steps"] for r in rows)
-    return dict(count=n,proved=wins,success_rate=p,wilson95=[max(0.,center-margin),min(1.,center+margin)],
-                coverage=sum(r["status"]!="environment_error" for r in rows)/n,
-                environment_errors=sum(r["status"]=="environment_error" for r in rows),
+    families={}
+    for r in rows:
+        f=families.setdefault(r["family"],dict(count=0,solved=0))
+        f["count"]+=1
+        f["solved"]+=int(r["solved"])
+    for f in families.values():f["success_rate"]=f["solved"]/f["count"]
+    return dict(count=n,solved=wins,proved=counts["proved"],refuted=counts["refuted"],
+                constructed=counts["constructed"],success_rate=p,
+                wilson95=[max(0.,center-margin),min(1.,center+margin)],
+                coverage=(n-counts["environment_error"]-counts["rejected"])/n,
+                rejected=counts["rejected"],environment_errors=counts["environment_error"],
+                widen_steps=sum(r["widen_steps"] for r in rows),
+                retrieval_pages=sum(r["retrieval_pages"] for r in rows),
+                stop_reasons=dict(reasons),families=families,
                 invalid_rate=sum(r["invalid"] for r in rows)/max(1,actions),
-                actions_per_second=actions/max(elapsed,1e-9),proofs_per_second=wins/max(elapsed,1e-9),
+                actions_per_second=actions/max(elapsed,1e-9),
+                solves_per_second=wins/max(elapsed,1e-9),
+                proofs_per_second=counts["proved"]/max(elapsed,1e-9),
                 mean_success_proof_length=sum(r["proof_length"] or 0 for r in rows)/max(1,wins),
                 mean_attempt_seconds=sum(r["seconds"] for r in rows)/n,wall_seconds=elapsed,
                 library_reuses=sum(r["library_reuse"] for r in rows))
@@ -50,7 +66,7 @@ def main():
     p.add_argument("--epochs",type=int,default=10)
     p.add_argument("--bootstrap-epochs",type=int,default=1,help="Generated, kernel-verified proof-program curriculum before unassisted search")
     p.add_argument("--depth",type=int,default=2)
-    p.add_argument("--family",choices=["logic","arithmetic","mixed"],default="mixed")
+    p.add_argument("--family",choices=["logic","arithmetic","construction","mixed"],default="mixed")
     p.add_argument("--horizon",type=int,default=128,help="Maximum attempted expansions per task")
     p.add_argument("--seconds",type=float,default=60,help="Search deadline per task; in-flight Lean call may finish later")
     p.add_argument("--seed",type=int,default=0)
@@ -58,12 +74,14 @@ def main():
     p.add_argument("--exploration",type=float,default=.1)
     p.add_argument("--policy",choices=["neural","uniform"],default="neural")
     p.add_argument("--tasks",type=Path)
-    p.add_argument("--statement",help="Formal Lean proposition for research")
+    p.add_argument("--statement",help="Formal Lean proposition or type for research")
+    p.add_argument("--intent",choices=["prove","refute","construct"],default="prove",
+                   help="Prove a proposition, prove its negation, or construct an inhabitant")
     p.add_argument("--header",type=Path,help="Trusted Lean imports and theory context for research or catalog")
     p.add_argument("--catalog",type=Path,help="Native declaration catalog database")
     p.add_argument("--checkpoint",type=Path)
     p.add_argument("--library",type=Path)
-    p.add_argument("--premises",type=int,default=32,help="Number of retrieved library candidates per search state")
+    p.add_argument("--premises",type=int,default=32,help="Premises per activation page (zero disables retrieval)")
     p.add_argument("--no-library",action="store_true")
     p.add_argument("--output",type=Path,default=Path("runs/default"))
     p.add_argument("--train-batch",type=int,default=64)
@@ -89,6 +107,7 @@ def main():
     if args.command=="train" and (args.tasks or args.policy!="neural"):p.error("train uses autonomous tasks and neural policy")
     if args.command=="research" and bool(args.statement)==bool(args.tasks):p.error("research requires exactly one of --statement or --tasks")
     if args.statement and args.command!="research":p.error("--statement belongs to research")
+    if args.intent!="prove" and not args.statement:p.error("--intent requires --statement; JSONL tasks carry their own intent")
     if args.header and args.command not in ("research","catalog"):p.error("--header belongs to research or catalog")
     if args.command=="research" and args.header and not args.statement:p.error("--header requires --statement")
     if args.buckets<2 or args.width<1 or args.heads<1 or args.width%args.heads or (args.recurrence is not None and args.recurrence<1):p.error("invalid network dimensions")
@@ -158,12 +177,14 @@ def main():
         return
     if args.command=="structure-eval":
         if not (args.checkpoint or args.model_dir):p.error("structure-eval requires model weights")
-        from learning import measure,measure_choices
+        from learning import measure,measure_choices,measure_derivations
         seed=-(1<<62)+(args.seed<<32)
         result=dict(phase="independent_synthetic_evaluation",seed=args.seed,
                     structure=measure(model,args,seed,args.depth,args.max_arity),
                     construction=measure_choices(model,args,seed-args.validation_count,
                                                  args.depth,args.max_arity),
+                    derivation=measure_derivations(model,args,seed-(1<<40),args.depth,args.max_arity),
+                    uniform_derivation=measure_derivations(None,args,seed-(1<<40),args.depth,args.max_arity),
                     arch=arch)
         args.output.mkdir(parents=True,exist_ok=True)
         append(args.output/"metrics.jsonl",[result])
@@ -203,16 +224,18 @@ def main():
                 args.teacher=args.command=="train" and epoch<args.bootstrap_epochs
                 if args.statement:
                     header=args.header.read_text(encoding="utf8") if args.header else ""
-                    data=[Task(args.statement,imports=header,name="human_problem")]
+                    data=[Task(args.statement,imports=header,name="human_problem",intent=args.intent)]
                 elif args.tasks:
                     data=[Task(**json.loads(l)) for l in args.tasks.read_text(encoding="utf8").splitlines() if l.strip()]
                 else:
-                    data=[]; local=set()
+                    data=lib.take_abstractions(seen,args.count) if args.command=="train" and not args.no_library else []
+                    local={task.key for task in data}
                     # Exact statement disjointness, not a claim of semantic disjointness.
                     limit=args.count*1000
                     for _ in range(limit):
-                        family=args.family if args.family!="mixed" else ("logic" if cursor%2 else "arithmetic")
-                        task=generate(cursor,args.depth,family);cursor+=1
+                        if len(data)>=args.count:break
+                        family=args.family if args.family!="mixed" else ("logic","arithmetic","construction")[cursor%3]
+                        task=generate(cursor,args.depth,family,args.max_arity);cursor+=1
                         if task.key not in seen and task.key not in local:
                             data.append(task);local.add(task.key)
                         if len(data)==args.count:break
@@ -261,7 +284,19 @@ def main():
                             seen.add(s.task.key)
                             if s.proof and not args.no_library:lib.add(s.task,s.proof,s.root.graph)
                 metric=summary(rows,time.perf_counter()-start)
+                if args.tasks:
+                    manifest_path=args.tasks.with_suffix(".manifest.json")
+                    if manifest_path.exists():
+                        manifest=json.loads(manifest_path.read_text(encoding="utf8"))
+                        total=manifest["total"]
+                        metric.update(benchmark=manifest["dataset"],benchmark_revision=manifest["revision"],
+                                      benchmark_split=manifest["split"],benchmark_total=total,
+                                      benchmark_exported=manifest["exported"],
+                                      benchmark_input_coverage=len(rows)/total,
+                                      benchmark_solve_rate=metric["solved"]/total)
                 metric.update(epoch=epoch,phase="bootstrap" if args.teacher else "search",teacher_steps=sum(r["teacher_steps"] for r in rows),exact_steps=sum(r["exact_steps"] for r in rows),neural_states=sum(r["neural_states"] for r in rows),library_size=len(lib.entries),abstraction_candidates=len(lib.patterns),seen=len(seen),peak_cuda_bytes=torch.cuda.max_memory_allocated(args.device) if args.device.startswith("cuda") else None)
+                metric.update(abstraction_attempted=sum(r["family"]=="abstraction" for r in rows),
+                              abstraction_proved=sum(r["family"]=="abstraction" and r["solved"] for r in rows))
                 append(args.output/"metrics.jsonl",[metric])
                 print(json.dumps(metric),flush=True)
                 if args.command=="train":

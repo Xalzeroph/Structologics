@@ -5,6 +5,7 @@ Declaration names are routing keys; the neural model receives their structures.
 """
 from contextlib import closing
 from dataclasses import dataclass
+from itertools import islice
 import json
 from pathlib import Path
 import sqlite3
@@ -95,24 +96,22 @@ class Catalog:
         root = b.add("goal", children=tuple(mapping[i] for i in roots))
         return b.graph((root,))
 
-    def retrieve(self, graph, header, limit):
-        if not limit or header != self.metadata["header"] or not graph.roots:
-            return ()
+    def iter_retrieve(self, graph, header):
+        if header != self.metadata["header"] or not graph.roots:
+            return
         target = graph.nodes[graph.roots[0]].children[0]
         _, target = graph.telescope(target)
         fingerprint=graph.shapes()[target]
         while graph.nodes[target].kind == "app":
             target = graph.nodes[target].children[0]
         node = graph.nodes[target]
-        head = node.label.split(":", 1)[0] if node.kind == "const" else node.kind
-        names = self.db.execute(
-            "SELECT name FROM declarations WHERE head=? AND shape=? ORDER BY type_id LIMIT ?",
-            (head, fingerprint, limit)).fetchall()
-        if len(names)<limit:
-            names.extend(self.db.execute(
-                "SELECT name FROM declarations WHERE head=? AND shape!=? ORDER BY type_id LIMIT ?",
-                (head, fingerprint, limit-len(names))).fetchall())
-        return tuple(Premise(name, self.graph(name)) for name, in names)
+        head = structural_label(node) if node.kind == "const" else node.kind
+        for comparison in ("=", "!="):
+            query=f"SELECT name FROM declarations WHERE head=? AND shape{comparison}? ORDER BY type_id"
+            for name, in self.db.execute(query,(head,fingerprint)):
+                yield Premise(name,self.graph(name))
+    def retrieve(self,graph,header,limit):
+        return tuple(islice(self.iter_retrieve(graph,header),limit))
 
 
 def export_catalog(environment, header, toolchain, output):

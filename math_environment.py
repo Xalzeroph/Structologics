@@ -1,9 +1,10 @@
 """Effective Lean environment. All search branches are whole proof states."""
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass,asdict
 from hashlib import sha256
+from itertools import islice
 import json
 import random
-import re
 import sqlite3
 from pathlib import Path
 from lean_interact import Command, LeanServer, ProofStep
@@ -18,16 +19,32 @@ class Task:
     declaration: bool = False
     family: str = "external"
     witness: tuple[str,...] = ()
+    intent: str = "prove"
+
+    @property
+    def target(self):
+        return {"prove":self.statement,"refute":f"¬ ({self.statement})",
+                "construct":self.statement}[self.intent]
 
     @property
     def key(self):
-        return sha256(json.dumps([self.imports,self.statement,self.declaration],ensure_ascii=False).encode()).hexdigest()
+        return sha256(json.dumps([self.imports,self.target,self.declaration,self.intent],
+                                 ensure_ascii=False).encode()).hexdigest()
 
     def prefix(self, name):
-        return f"theorem {name} {self.statement}" if self.declaration else f"theorem {name} : {self.statement}"
+        declaration_kind="noncomputable def" if self.intent=="construct" else "theorem"
+        if self.declaration:
+            if self.intent=="refute":
+                raise ValueError("refutation requires an explicit proposition")
+            return f"{declaration_kind} {name} {self.statement}"
+        return f"{declaration_kind} {name} : {self.target}"
 
-def generate(seed, depth, family="logic"):
+def generate(seed, depth, family="logic",max_arity=2):
     """Procedural tasks only, no human theorem corpus or pretrained weights."""
+    if family=="construction":
+        from construction import generate as generate_problem
+        statement,witness=generate_problem(seed,depth,max_arity).lean_problem()
+        return Task(statement,name=str(seed),family=family,witness=witness)
     r = random.Random(seed)
     if family == "arithmetic":
         n,m,k = (r.randrange(2**(depth+1)) for _ in range(3))
@@ -102,13 +119,21 @@ class Library:
     def __init__(self,path=None,catalog=None):
         self.catalog=catalog
         self.entries={}
+        self.ordered=[]
         self.patterns={}
+        self.abstractions=deque()
         self.index=sqlite3.connect(":memory:")
         self.index.execute("CREATE VIRTUAL TABLE premises USING fts5(key UNINDEXED, body)")
         if path:
             for line in Path(path).read_text(encoding="utf8").splitlines():
                 x=json.loads(line)
                 self.insert(Lemma(Task(**x["task"]),tuple(x["proof"]),Graph.from_wire(x["graph"])),discover=False)
+            patterns=Path(path).with_name("abstraction_candidates.jsonl")
+            if patterns.exists():
+                for line in patterns.read_text(encoding="utf8").splitlines():
+                    row=json.loads(line)
+                    self.patterns[pattern_signature(Graph.from_wire(row["graph"]))]=row
+                    self.abstractions.extend(Task(**task) for task in row.get("proposals",()))
     def close(self):
         self.index.close()
         if self.catalog:self.catalog.close()
@@ -125,31 +150,57 @@ class Library:
                         pattern,holes=anti_unify(a,ai,b,bi)
                         if holes and len(pattern.nodes)>1:
                             sig=pattern_signature(pattern)
-                            self.patterns.setdefault(sig,dict(graph=pattern.wire(),sources=[key,other.task.key],status="syntactic_candidate"))
+                            if sig not in self.patterns:
+                                closed=a.closed_nodes()
+                                indices=dict.fromkeys(i for i,_ in holes.values() if closed[i])
+                                proposals=[Task(f"sl_abstract {lemma.name} {i}",
+                                                name=f"{lemma.name}:{i}",family="abstraction")
+                                           for i in indices]
+                                self.patterns[sig]=dict(graph=pattern.wire(),sources=[key,other.task.key],
+                                                        status="syntactic_candidate",
+                                                        proposals=[asdict(task) for task in proposals])
+                                self.abstractions.extend(proposals)
             self.entries[key]=lemma
+            self.ordered.append(lemma)
             self.index.execute("INSERT INTO premises(key,body) VALUES (?,?)",(key," ".join(lemma.graph.features())))
+    def take_abstractions(self,seen,limit):
+        tasks=[]
+        local=set()
+        while self.abstractions and len(tasks)<limit:
+            task=self.abstractions.popleft()
+            if task.key not in seen and task.key not in local:
+                tasks.append(task)
+                local.add(task.key)
+        return tasks
     def add(self,task,proof,graph):
         if not task.imports and not task.declaration and task.family!="external":
             self.insert(Lemma(task,tuple(proof),graph))
-    def retrieve(self,observation,available,limit):
-        if not available or limit==0:return ()
+    def iter_retrieve(self,observation,available):
+        if not available:return
         terms=observation.features()
-        if not terms:return ()
+        if not terms:return
         query=" OR ".join('"'+t+'"' for t in terms)
-        result=[]
         for key, in self.index.execute("SELECT key FROM premises WHERE premises MATCH ? ORDER BY rank",(query,)):
             if key in available:
-                result.append(available[key])
-                if len(result)>=limit:break
-        return tuple(result)
+                yield available[key]
+    def retrieve(self,observation,available,limit):
+        return tuple(islice(self.iter_retrieve(observation,available),limit))
     def save(self,path):
         from dataclasses import asdict
-        with Path(path).open("w",encoding="utf8") as f:
-            for x in self.entries.values():
+        path=Path(path)
+        pending=path.with_suffix(".tmp")
+        with pending.open("w",encoding="utf8") as f:
+            for x in self.ordered:
                 f.write(json.dumps(dict(task=asdict(x.task),proof=x.proof,graph=x.graph.wire()),ensure_ascii=False)+"\n")
-        Path(path).with_name("abstraction_candidates.jsonl").write_text("".join(json.dumps(x,ensure_ascii=False)+"\n" for x in self.patterns.values()),encoding="utf8")
+        pending.replace(path)
+        patterns=path.with_name("abstraction_candidates.jsonl")
+        pending=patterns.with_suffix(".tmp")
+        with pending.open("w",encoding="utf8") as f:
+            for x in self.patterns.values():
+                f.write(json.dumps(x,ensure_ascii=False)+"\n")
+        pending.replace(patterns)
 
-def actions(state,lemmas):
+def actions(state,lemmas=()):
     """Use known structural rules directly; learn only unresolved choices."""
     graph=state.graph
     names=list(dict.fromkeys(n for n in graph.locals if n.isidentifier()))
@@ -161,9 +212,9 @@ def actions(state,lemmas):
     for local_id in goal.children[1:]:
         local=graph.nodes[local_id]
         name=local.label.split(":",1)[0]
-        if local.kind=="local" and local.children[0]==target_id and name in names:
+        if len(graph.roots)==1 and local.kind=="local" and local.children[0]==target_id and name in names:
             return ("exact "+name,)
-    if target.kind=="forall":return ("intro "+fresh,)
+    if len(graph.roots)==1 and target.kind=="forall":return ("intro "+fresh,)
     def head(i):
         arguments=[]
         while graph.nodes[i].kind=="app":
@@ -172,35 +223,46 @@ def actions(state,lemmas):
         n=graph.nodes[i]
         return n.label.split(":",1)[0] if n.kind=="const" else "",list(reversed(arguments))
     symbol,args=head(target_id)
-    if symbol=="And":return ("constructor",)
-    if symbol=="Eq" and len(args)>=2 and args[-1]==args[-2]:return ("rfl",)
-    result=["assumption","rfl"]
+    if len(graph.roots)==1:
+        if symbol=="And":return ("constructor",)
+        if symbol=="Eq" and len(args)>=2 and args[-1]==args[-2]:return ("rfl",)
+    result=["assumption","rfl","intro "+fresh,"constructor","decide","contradiction","simp",
+            "exact default","infer_instance","solve_by_elim"]
     if symbol=="Or":result.extend(("left","right"))
-    if symbol=="Exists":result.append("constructor")
     for n in names:result.extend(f"{op} {n}" for op in ("exact","apply","cases"))
     if any(n.kind=="const" and n.label.split(":",1)[0]=="Nat" for n in graph.nodes):
-        result.extend(("simp","omega"))
+        result.append("omega")
         result.extend(f"induction {n}" for n in names)
-    for l in lemmas:result.extend((f"apply {l.name}",f"exact {l.name}"))
-    return tuple(dict.fromkeys(result))
+    return tuple(dict.fromkeys(result+list(premise_actions(lemmas))))
+
+def premise_actions(lemmas):
+    return tuple(dict.fromkeys(f"{op} {l.name}" for l in lemmas for op in ("apply","exact")))
 
 def errors(response):
     return (response.__class__.__name__=="LeanError" or
             any(m.severity=="error" for m in (getattr(response,"messages",None) or [])))
+
+class RejectedConjecture(RuntimeError):
+    """A generated candidate is not a well-formed proposition."""
+
 
 class Environment:
     def __init__(self,config,timeout=None):
         self.server=LeanServer(config)
         self.timeout=timeout
         self.bases={}
-    def run(self,query):
+    def run(self,query,allow_tactic_failure=False):
         response=self.server.run(query,timeout=self.timeout)
-        if response.__class__.__name__=="LeanError":raise RuntimeError(response.message)
+        if response.__class__.__name__=="LeanError":
+            if not (allow_tactic_failure and response.message.startswith("Lean error:")):
+                raise RuntimeError(response.message)
         return response
     def close(self):
         self.server.kill()
     def start(self,task,lemmas=()):
         self.task=task
+        self.axioms=()
+        self.verified_env=None
         # Incremental per-header certified environments; reuse only session-local handles.
         if not self.server.is_alive():
             self.server.restart()
@@ -209,21 +271,22 @@ class Environment:
             response=self.run(Command(cmd="import Lean\n"+task.imports+"\n"+LEAN_CORE))
             if errors(response):raise RuntimeError(str(response))
             base=response.env
-            self.bases[task.imports]=(base,{},set())
-        base,accepted,processed=self.bases[task.imports]
-        for lemma in lemmas:
-            key=lemma.task.key
-            if key==task.key:raise RuntimeError("evaluation target overlaps the proof library")
-            if key in processed:continue
+            self.bases[task.imports]=(base,{},0)
+        base,accepted,cursor=self.bases[task.imports]
+        # The shared library is append-only during a run; each worker consumes
+        # the suffix it has not installed, rather than rescanning all entries.
+        for lemma in lemmas[cursor:]:
             response=self.run(Command(cmd=lemma.source,env=base))
-            processed.add(key)
-            if errors(response) or getattr(response,"sorries",[]):continue
-            base=response.env
-            accepted[key]=lemma
-            self.bases[task.imports]=(base,accepted,processed)
+            cursor+=1
+            if not errors(response) and not getattr(response,"sorries",[]):
+                base=response.env
+                accepted[lemma.task.key]=lemma
+            self.bases[task.imports]=(base,accepted,cursor)
         self.base=base
         self.lemmas=accepted
         response=self.run(Command(cmd=task.prefix("research_goal")+" := by sorry",env=base))
+        if errors(response) and task.family=="abstraction":
+            raise RejectedConjecture(str(response))
         if errors(response) or len(getattr(response,"sorries",[]))!=1:
             raise RuntimeError(str(response))
         s=response.sorries[0]
@@ -250,7 +313,7 @@ class Environment:
         if errors(response):raise RuntimeError(str(response))
         return State(handle,tuple(goals),self.graph_from_response(response),path)
     def expand(self,state,action):
-        response=self.run(ProofStep(tactic=action,proof_state=state.handle))
+        response=self.run(ProofStep(tactic=action,proof_state=state.handle),allow_tactic_failure=True)
         if errors(response) or getattr(response,"proof_state",None) is None or response.proof_status.startswith("Error"):
             return None,False
         path=state.path+(action,)
@@ -266,6 +329,8 @@ class Environment:
         audit=self.run(Command(cmd="#print axioms research_verified",env=verified.env))
         if errors(audit) or any("sorryAx" in m.data for m in getattr(audit,"messages",[])):
             return None,False
+        self.axioms=tuple(m.data for m in audit.messages)
+        self.verified_env=verified.env
         return child,True
 
 

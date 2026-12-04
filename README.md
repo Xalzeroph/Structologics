@@ -12,7 +12,7 @@ Structure-native mathematical research intelligence: autonomous structural cogni
 - Whole-proof-state search, cumulative path probabilities, expert iteration, verified closed lemmas and structure-aware premise retrieval. The native catalog exporter reuses the Lean expression serializer, imports declaration types and definitional content, and indexes a shared DAG on disk.
 - A formal research interface and certificate-source export; SafeTensors packaging, loading, independent evaluation and explicit Hugging Face publication.
 
-The native Lean paths await toolchain installation and end-to-end acceptance. Generalized certified abstraction, countermodels, open-ended theory discovery, long-horizon research and natural-language exchange remain incomplete.
+Native Lean 4.19.0 observation, kernel-verified search, closed-expression abstraction, declaration indexing and certificate export have passed real execution. General dependent and higher-order abstraction, full Mathlib import, semantic countermodel generation, open-ended theory discovery, long-horizon research and natural-language exchange remain incomplete.
 
 ## Storage and runtime ownership
 
@@ -90,6 +90,15 @@ Windows RTX 4060 Laptop, PyTorch 2.14.1+cu126. RSLN 2,491,521 parameters, width 
 The preceding shallow-recurrence joint model remained near uniform construction choice. Typed domain/codomain incidence, name-independent symbol representation and deeper shared recurrence resolved that observed bottleneck on the generated tasks. This is a joint intervention, not an isolated ablation. The final training stage took 46.37 s of training-loop time, excluding initialization, evaluation and checkpoint I/O; maximum reported peak GPU allocation was 910,689,792 bytes.
 
 Local checkpoint: runs/pretrain-v04-typed/model.pt. Export: runs/export-v04-typed/. Weight SHA-256: bd7bbbab3a5d8f895ed8038255239b0591513dad1359415edf8b97e147b7d6a8. These are synthetic curriculum metrics, not formal theorem-proving success or research-mathematics performance.
+
+## Verified formal execution (2026-12-04)
+
+- Independent synthetic derivations (seed 43, depth 32, arity 5): 476/512 solved (92.97%), uniform 33/512 (6.45%); nontrivial 393/429 (91.61%). Full selected-rule closure is checked, not merely the next rule.
+- Lean 4.19.0 bootstrap: 12/12 kernel-verified tasks, four each in logic, arithmetic and construction. Subsequent unassisted abstraction: 4/12 certified, six unknown, two rejected; no environment errors. Library grew to 16 certified entries.
+- Independent generated Lean evaluation (depth 4): 10/12 proved, no teacher steps or environment errors. Arithmetic 4/4, construction 4/4, logic 2/4. This small generated test is not a public benchmark or evidence of model-only causality.
+- Research intents prove/refute/construct share one executor. Refutation of `2 = 3` and construction of `Nat × Nat` passed with uniform policy and exported Lean certificates.
+- Native Lean core catalog: 317,524 declarations, 6,239,469 DAG nodes; `runs/catalog-core-v04/catalog.sqlite`. Full Mathlib is not yet imported.
+- Formal checkpoint: `runs/formal-v04-verified/model.pt`; SafeTensors export: `runs/export-formal-v04`. Training includes 494 structure updates, 10 policy updates and 16 formal proofs. Use `PYTHONUTF8=1` in the Windows shell before running Lean commands.
 
 ## External benchmarks
 

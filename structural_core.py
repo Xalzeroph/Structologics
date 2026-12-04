@@ -55,6 +55,24 @@ class Graph:
             roots.append(builder.add("premise",name,tuple(mapping[r] for r in graph.roots)))
         return builder.graph(roots,self.locals)
 
+    def closed_nodes(self):
+        """Bottom-up scope requirements; -1 denotes free or metavariable use."""
+        scope=[]
+        for node in self.nodes:
+            children=tuple(scope[i] for i in node.children)
+            if node.kind in ("fvar","mvar") or -1 in children:
+                required=-1
+            elif node.kind=="bvar":
+                required=int(node.label)+1
+            elif node.kind in ("forall","lam"):
+                required=max(children[0],children[1]-1)
+            elif node.kind=="let":
+                required=max(children[0],children[1],children[2]-1)
+            else:
+                required=max(children,default=0)
+            scope.append(required)
+        return tuple(n==0 for n in scope)
+
     def shapes(self):
         """Compute each structural fingerprint once in topological DAG order."""
         shapes=[]

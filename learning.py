@@ -12,6 +12,7 @@ import torch
 from torch.nn import functional as F
 
 from structural_core import Builder
+from construction import Derivation, generate as generate_problem
 
 
 def generate_structure(seed, compositions, max_arity):
@@ -163,80 +164,7 @@ def pretrain(model, opt, args, arch, checkpoint):
 
 
 def generate_construction(seed, compositions, max_arity):
-    """A synthetic typed construction task with a minimal proof-height teacher.
-
-    Function declarations are assumptions, not imported mathematical truths.
-    The agenda computes type reachability in this finite generated fragment.
-    It never substitutes for Lean verification of an external proposition.
-    """
-    from collections import deque
-
-    rng = random.Random(seed)
-    b = Builder()
-    n = compositions + max_arity + 2
-    types = [b.add("const", f"T{rng.getrandbits(96):024x}") for _ in range(n)]
-    order = list(range(n))
-    rng.shuffle(order)
-    base_count = rng.randint(1, max_arity)
-    reachable_count = rng.randint(base_count+1, n-1)
-    initial = order[:base_count]
-    goal = order[reachable_count-1]
-    rules = []
-    for i in range(base_count, reachable_count):
-        domains = tuple(order[rng.randrange(i)] for _ in range(rng.randint(1, max_arity)))
-        rules.append((domains, order[i]))
-    # Arbitrary additional rules include cyclic, disconnected and alternative
-    # paths; the correct target is not encoded in the order of declarations.
-    for _ in range(compositions):
-        domains = tuple(rng.randrange(n) for _ in range(rng.randint(1, max_arity)))
-        rules.append((domains, rng.randrange(n)))
-    for _ in range(max_arity):
-        domains = tuple(rng.randrange(n) for _ in range(rng.randint(1, max_arity)))
-        rules.append((domains, goal))
-    rng.shuffle(rules)
-
-    # Breadth-first hypergraph closure: each type and incidence is visited once.
-    # Since each edge has unit height cost, the first discovery gives minimum
-    # construction height (repeated premises may use the same available term).
-    waiting = [[] for _ in types]
-    remaining = []
-    for i, (domains, _) in enumerate(rules):
-        distinct = set(domains)
-        remaining.append(len(distinct))
-        for x in distinct:
-            waiting[x].append(i)
-    distance = {i: 0 for i in initial}
-    queue = deque(initial)
-    while queue:
-        x = queue.popleft()
-        for i in waiting[x]:
-            remaining[i] -= 1
-            if remaining[i] == 0:
-                _, output = rules[i]
-                if output not in distance:
-                    distance[output] = distance[x]+1
-                    queue.append(output)
-
-    locals_, names, candidates, costs = [], [], [], []
-    for i in initial:
-        name = f"x{len(names)}"
-        names.append(name)
-        locals_.append(b.add("local", name+":"+name, (types[i],)))
-    for domains, output in rules:
-        name = f"f{len(names)}"
-        names.append(name)
-        typ = types[output]
-        for index in reversed(domains):
-            typ = b.add("forall", "anonymous:default", (types[index], typ))
-        locals_.append(b.add("local", name+":"+name, (typ,)))
-        if output == goal:
-            candidates.append("apply "+name)
-            costs.append(1+max(distance.get(x, float("inf")) for x in domains))
-    rng.shuffle(locals_)
-    root = b.add("goal", children=(types[goal], *locals_))
-    best = min(costs)
-    indices = tuple(i for i, cost in enumerate(costs) if cost == best)
-    return b.graph((root,), names), tuple(candidates), indices
+    return generate_problem(seed, compositions, max_arity).task()
 
 
 def choice_batch(model, tasks):
@@ -273,3 +201,41 @@ def measure_choices(model, args, seed, depth, arity):
             total += count
     return dict(count=total, loss=loss/total, accuracy=correct/total,
                 uniform_accuracy=chance/total)
+
+def measure_derivations(model, args, seed, depth, arity):
+    """Evaluate complete selected-rule DAGs, not isolated teacher action labels."""
+    rng = random.Random(seed)
+    results = []
+    if model is not None:
+        model.eval()
+    start = time.perf_counter()
+    with torch.inference_mode():
+        for first in range(0,args.validation_count,args.train_batch):
+            states = [Derivation(generate_problem(seed+i,depth,arity))
+                      for i in range(first,min(first+args.train_batch,args.validation_count))]
+            active = list(states)
+            while active:
+                choices = [(s,s.next()) for s in active]
+                active = [s for s,choice in choices if choice is not None]
+                ready = [choice for _,choice in choices if choice is not None]
+                if not ready:
+                    break
+                if model is None:
+                    indices = [rng.randrange(len(ids)) for _,_,_,ids in ready]
+                else:
+                    logits,_ = model([g for _,g,_,_ in ready],
+                                     [a for _,_,a,_ in ready])
+                    indices = torch.stack([x.argmax() for x in logits]).cpu().tolist()
+                for s,(goal,_,_,ids),index in zip(active,ready,indices):
+                    s.choose(goal,ids[index])
+            results.extend(s.result() for s in states)
+    def aggregate(rows):
+        count = len(rows)
+        solved = sum(r["solved"] for r in rows)
+        return dict(count=count,solved=solved,success_rate=solved/count if count else None,
+                    optimal_rate=sum(r["optimal"] for r in rows)/count if count else None,
+                    mean_rules=sum(r["selected"] for r in rows)/count if count else None,
+                    mean_proof_height=sum(r["height"] or 0 for r in rows)/solved if solved else None)
+    return dict(**aggregate(results),
+                nontrivial=aggregate([r for r in results if r["reference_height"]>1]),
+                seconds=time.perf_counter()-start)

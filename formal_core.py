@@ -77,7 +77,7 @@ partial def exportExpr (e : Expr) : StateM ExportState Nat := do
   let cs ← children.mapM exportExpr
   let s ← get
   let i := s.nodes.size
-  set { seen := s.seen.insert e i, nodes := s.nodes.push (Json.arr #[toJson kind,toJson label,toJson cs]) }
+  set { s with seen := s.seen.insert e i, nodes := s.nodes.push (Json.arr #[toJson kind,toJson label,toJson cs]) }
   return i
 
 elab "sl_observe" : tactic => do
@@ -133,6 +133,24 @@ elab "#sl_export " name:ident : command => do
   let nodes := state.nodes.push (Json.arr #[toJson "declaration",toJson (toString info.name),toJson children])
   let payload := Json.mkObj [("nodes",toJson nodes),("roots",toJson #[root]),("locals",toJson (#[] : Array String))]
   logInfo m!"SLGRAPH:{payload.compress}"
+
+-- Generalization is a conjecture constructor, not a new axiom. The caller
+-- must prove the resulting proposition using the same research executor.
+-- Only closed source expressions may become fresh parameters; Lean manages
+-- binder substitution and the elaboration of the resulting theorem type.
+elab "sl_abstract " name:ident index:num : term => do
+  let info ← getConstInfo name.getId
+  let (_, st) := (exportExpr info.type).run {}
+  let some i := index.raw.isNatLit?
+    | throwError "expected a native expression index"
+  let some (part, _) := st.seen.toList.find? (fun p => p.2 == i)
+    | throwError "unknown native expression index"
+  if part.hasLooseBVars || part.hasFVar || part.hasMVar then
+    throwError "abstraction requires a closed expression"
+  let typ ← inferType part
+  withLocalDeclD `sl_parameter typ fun x => do
+    let body := info.type.replace fun e => if e == part then some x else none
+    mkForallFVars #[x] body
 
 end Structologics
 """
