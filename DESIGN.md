@@ -89,3 +89,11 @@ For N padded observation nodes, byte length L, width d and r recurrent iteration
 
 A proof-state interface exposing Lean Expr DAGs and local contexts, learned anti-unification/generalization of candidate definitions, proof-producing translations between theory signatures, and certified counterexample generation must each have an explicit semantics and an independent benchmark. They cannot be asserted complete from the closed-lemma learner. For public evaluation, pin actual dataset revisions and compatible Lean/Mathlib, measure coverage, and distinguish built-in tactic competence from learned discovery. For hardware, profile actual CUDA kernel time, utilization, CPU time and transfers at several concurrency levels. No claim of theoretical optimality is justified before these experiments.
 
+## 10. Recorded acceptance evidence (2026-12-04)
+
+- Windows RTX 4060 Laptop, CUDA PyTorch 2.14.1+cu126: network smoke passed actual forward, backward and AdamW step, finite logits, 313729 parameters at width 128, heads 4, recurrence 2.
+- Generated 1000 depth-3 constructive logic tasks: 919 distinct exact descriptions. Witness validity remains subject to Lean replay.
+- SQLite FTS5 initialized and retrieved an inserted premise. This is an indexing check, not proof verification.
+- miniF2F source: brando/minif2f-lean4, immutable revision f4fc25ce830b0ecadc9e626827e8730bf74610c2, test split. Native dataset loader returned 244 entries; 225 were exported, 19 were already commented out upstream with Error annotations (Real.log, Real.pi, real exponentiation, irrationality and related declarations). These are not importer parsing failures; do not silently uncomment or claim full proof coverage. Export SHA256: 50d566bf683737a6c87e397f5c7094605dd2fb9dc3d54659fc8fe82df6e4bb3e. Preserve the full benchmark denominator 244 and separately report the 225 supported inputs. Local export and manifest: runs/minif2f-test.jsonl and runs/minif2f-test.manifest.json.
+- LeanInteract 0.11.6 and elan launcher installed. Lean v4.19.0 official release archive transfer still stalled at zero bytes at the last observation. No Lean proof replay, end-to-end training or public benchmark proof score has been verified in this run.
+
